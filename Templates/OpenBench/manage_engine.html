@@ -23,6 +23,14 @@
                 </div>
 
                 <div class="row">
+                    <label for="protocol"> Protocol </label>
+                    <select id="protocol" name="protocol" {% if not can_manage %}disabled{% endif %}>
+                        <option {% if engine_config.protocol != 'usi' %}selected{% endif %} value="uci"> UCI (chess) </option>
+                        <option {% if engine_config.protocol == 'usi' %}selected{% endif %} value="usi"> USI (shogi) </option>
+                    </select>
+                </div>
+
+                <div class="row">
                     <label for="private"> Private </label>
                     <select id="private" name="private" {% if not can_manage %}disabled{% endif %}>
                         {% if engine_config.private %}

@@ -71,6 +71,13 @@ REPORT_INTERVAL  = 30 # Seconds between reports to the Server
 IS_WINDOWS = platform.system() == 'Windows' # Don't touch this
 IS_LINUX   = platform.system() != 'Windows' # Don't touch this
 
+# Match runner processes of the current workload. Their process trees are killed when it ends,
+# so engines are never killed by executable name (local binaries may be in use elsewhere)
+RUNNERS = []
+
+# Names of local binaries: no path separators, no leading dot
+LOCAL_NAME = re.compile(r'^[A-Za-z0-9_+-][A-Za-z0-9_.+-]{0,63}$')
+
 
 class Configuration:
 
@@ -100,6 +107,8 @@ class Configuration:
         self.secret_token   = 'None'
         self.syzygy_max     = 2
         self.blacklist      = []
+        self.local_engines  = []
+        self.fastchess_ver  = None
 
         self.process_args(args)   # Rest of the command line settings
         self.check_requirements() # Checks for Make, and g++ or clang++
@@ -122,21 +131,36 @@ class Configuration:
         self.only        = args.only     if args.only     else []
         self.cli_options = args.cli_options
 
+        # Prebuilt engines kept on this machine: --local-engine NAME=DIR, and books: --local-books DIR
+        self.local_dirs  = dict(x.split('=', 1) for x in (args.local_engine or []))
+        self.local_books = args.local_books
+        for name, path in self.local_dirs.items():
+            if not os.path.isdir(path):
+                print('[Error] --local-engine %s: %s is not a directory' % (name, path))
+                sys.exit()
+
     def check_requirements(self):
 
+        # Workers given --local-engine can run without build tools (USI engines only, see usi_runner.py)
+        need_tools = not self.local_dirs
+
         # Verify that we have make installed
-        print('\nLooking for Make... [v%s]' % locate_utility('make'))
+        print('\nLooking for Make... [v%s]' % locate_utility('make', force_exit=need_tools, report_error=need_tools))
 
         # Look for either g++ or clang++
         gcc_ver       = locate_utility('g++', force_exit=False, report_error=False)
         clang_ver     = locate_utility('clang++', force_exit=False, report_error=False)
         self.cxx_comp = 'g++' if gcc_ver else 'clang++' if clang_ver else None
-        print('Looking for C++ Compiler... [%s v%s]' % (self.cxx_comp, locate_utility(self.cxx_comp)))
+        if self.cxx_comp:
+            print('Looking for C++ Compiler... [%s v%s]' % (self.cxx_comp, locate_utility(self.cxx_comp)))
 
         # Cannot build fastchess nor observe CPU flags
-        if not self.cxx_comp:
+        if not self.cxx_comp and need_tools:
             print ('[Error] Unable to locate C++ Compiler (g++ or clang++)')
             sys.exit()
+
+        if not self.cxx_comp:
+            print ('[Note] No C++ Compiler: only local USI engines can be played')
 
     def init_client(self):
 
@@ -172,6 +196,9 @@ class Configuration:
 
         # For each engine, attempt to find a valid compiler
         for engine, build_info in data.items():
+
+            # Local engines are never built
+            if build_info.get('local'): continue
 
             # Try to find at least one working compiler
             for compiler in build_info['compilers']:
@@ -210,6 +237,18 @@ class Configuration:
             print('%-16s | %s' % (engine, ['Missing', 'Found'][has_token]))
             if has_token: self.git_tokens[engine] = True
 
+    def scan_for_local_engines(self, data):
+
+        print ('\nScanning for Local Engines...')
+
+        # Local engines we were given a directory for, and can play: USI via usi_runner.py, UCI via fastchess
+        for engine, build_info in data.items():
+            if not build_info.get('local'): continue
+            playable = build_info.get('protocol') == 'usi' or self.fastchess_ver
+            if engine in self.local_dirs and playable:
+                self.local_engines.append(engine)
+            print('%-16s | %s' % (engine, self.local_dirs.get(engine, 'Missing') if playable else 'No match runner'))
+
     def scan_for_cpu_flags(self, data):
 
         print('\nScanning for CPU Flags...')
@@ -240,7 +279,7 @@ class Configuration:
         print('\nDetermining ISA...')
 
         # Match the machine to a Stockfish-style ISA using our C++ compiler
-        self.isa_name = isa_detector.detect_isa(self.cxx_comp)
+        self.isa_name = isa_detector.detect_isa(self.cxx_comp) if self.cxx_comp else 'Unknown'
         print('Found   | %s' % (self.isa_name))
 
     def determine_uarch(self):
@@ -433,11 +472,23 @@ class MatchRunner:
     ## and a small number of secondary arguments that are not housed in the Configuration
 
     @staticmethod
+    def is_usi(config):
+        return config.workload['test']['dev'].get('protocol', 'uci') == 'usi'
+
+    @staticmethod
     def executable(config):
+
+        # USI (shogi) games are played by usi_runner.py, which takes fastchess-style flags
+        if MatchRunner.is_usi(config):
+            return '%s usi_runner.py' % (shlex.quote(sys.executable.replace('\\', '/')))
+
         return ['fastchess-ob.exe', './fastchess-ob'][IS_LINUX]
 
     @staticmethod
     def basic_settings(config):
+
+        if MatchRunner.is_usi(config):
+            return '-variant shogi'
 
         # Assume Fischer if FRC, 960, or FISCHER appears in the Opening Book
         book_name = config.workload['test']['book']['name'].upper()
@@ -533,7 +584,15 @@ class MatchRunner:
 
         # Join options together in format expected by match runner
         options = ' option.'.join([''] + re.findall(r'"[^"]*"|\S+', options))
-        return '-engine dir=Engines/ cmd=./%s proto=uci %s%s name=%s-%s' % (command, control, options, engine, branch)
+        proto   = config.workload['test'][branch].get('protocol', 'uci')
+
+        # Local engines run in place, from their own directory
+        if config.workload['test'][branch].get('local'):
+            folder, binary = os.path.split(command.replace('\\', '/'))
+            return '-engine dir=%s cmd=%s proto=%s %s%s name=%s-%s' % (
+                shlex.quote(folder), shlex.quote(binary), proto, control, options, engine, branch)
+
+        return '-engine dir=Engines/ cmd=./%s proto=%s %s%s name=%s-%s' % (command, proto, control, options, engine, branch)
 
     @staticmethod
     def pgnout_settings(config, timestamp, runner_idx):
@@ -592,7 +651,15 @@ class MatchRunner:
         del results['games'][second]
 
     @staticmethod
-    def kill_everything(dev_process, base_process):
+    def kill_everything(config, dev_process, base_process):
+
+        # The runners' process trees hold every engine this workload started
+        while RUNNERS:
+            kill_process_tree(RUNNERS.pop())
+
+        # Never kill local binaries by name: the same executable may be running elsewhere on this machine
+        if config.workload['test']['dev'].get('local') or config.workload['test']['base'].get('local'):
+            return
 
         if IS_LINUX:
             utils.kill_process_by_name('fastchess-ob')
@@ -783,6 +850,52 @@ def compare_versions(program_path, min_version_str):
     minimum_ver = tuple(map(int, min_version_str.split('.')))
     return version_str if program_ver >= minimum_ver else None
 
+def kill_process_tree(process):
+
+    # Children first, so none of them is orphaned and missed
+    try:
+        procs = psutil.Process(process.pid).children(recursive=True) + [psutil.Process(process.pid)]
+    except psutil.NoSuchProcess:
+        return
+
+    for proc in procs:
+        try: proc.kill()
+        except psutil.NoSuchProcess: pass
+
+def locate_local_engine(config, engine, name):
+
+    # <dir>/<name>.exe, <dir>/<name>, or <dir>/<name>/ holding exactly one executable
+    if engine not in config.local_dirs or not LOCAL_NAME.match(name):
+        return None
+
+    path = os.path.join(config.local_dirs[engine], name)
+    for candidate in (path + '.exe', path):
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+
+    if os.path.isdir(path):
+        suffix = '.exe' if IS_WINDOWS else ''
+        found  = [f for f in os.listdir(path) if os.path.isfile(os.path.join(path, f)) and f.endswith(suffix)
+                  and (IS_WINDOWS or os.access(os.path.join(path, f), os.X_OK))]
+        if len(found) == 1:
+            return os.path.abspath(os.path.join(path, found[0]))
+
+    return None
+
+def prepare_local_book(config):
+
+    # "local:<file>" books are copied from --local-books, and then sha-checked like any download
+    book   = config.workload['test']['book']
+    source = book['source']
+    if not source.startswith('local:') or os.path.exists(os.path.join('Books', book['name'])):
+        return
+
+    fname = source[len('local:'):]
+    if not config.local_books or not LOCAL_NAME.match(fname) or not os.path.isfile(os.path.join(config.local_books, fname)):
+        raise utils.OpenBenchCorruptedBookException('Local book %s not found in --local-books' % (fname))
+
+    shutil.copyfile(os.path.join(config.local_books, fname), os.path.join('Books', book['name']))
+
 def locate_utility(util, force_exit=True, report_error=True):
 
     try: return get_version(util)
@@ -949,6 +1062,12 @@ def determine_scale_factor(config, dev_name, base_name):
 ## connection and then make simple requests to retrieve Workloads as json objects
 
 def server_configure_fastchess(config):
+
+    # Without a C++ compiler only USI engines can be played, and they do not use fastchess
+    if not config.cxx_comp:
+        config.fastchess_ver = None
+        return
+
     server_configure_match_runner(config, 'fastchess', build_fastchess_in_dir)
 
 def server_configure_match_runner(config, name, build_func):
@@ -1031,6 +1150,7 @@ def server_configure_worker(config):
 
     config.scan_for_compilers(data)      # Public engine build tools
     config.scan_for_private_tokens(data) # Private engine access tokens
+    config.scan_for_local_engines(data)  # Prebuilt engines found on this machine
     config.scan_for_cpu_flags(data)      # For executing binaries
     config.determine_isa()               # Stockfish-style ISA of this machine
     config.determine_uarch()             # Micro-architecture of this machine, e.g. zen4
@@ -1063,6 +1183,7 @@ def server_configure_worker(config):
         'cli_options'    : config.cli_options,    # Command line options except for credentials and server
         'cxx_comp'       : config.cxx_comp,       # C++ Compiler used to build Fastchess binaries
         'fastchess_ver'  : config.fastchess_ver,  # Fastchess Version, set during server_configure_fastchess()
+        'local_engines'  : config.local_engines,  # Engines this machine holds prebuilt binaries for
         'client_ver'     : CLIENT_VERSION,        # Version of the Client, which the server may reject
     }
 
@@ -1123,6 +1244,7 @@ def server_request_workload(config):
 def complete_workload(config):
 
     # Download the opening book, throws an exception on corruption
+    prepare_local_book(config)
     utils.download_opening_book(
         config.workload['test']['book']['sha'   ],
         config.workload['test']['book']['source'],
@@ -1171,12 +1293,12 @@ def complete_workload(config):
             rr = ResultsReporter(config, tasks, results, abort_flag)
             rr.process_until_finished()
             rr.send_errors(timestamp, runner_cnt)
-            MatchRunner.kill_everything(dev_name, base_name)
+            MatchRunner.kill_everything(config, dev_name, base_name)
 
         # Kill everything during an Exception, but print it
         except (Exception, KeyboardInterrupt):
             abort_flag.set()
-            MatchRunner.kill_everything(dev_name, base_name)
+            MatchRunner.kill_everything(config, dev_name, base_name)
             raise
 
         pgn_files = [MatchRunner.pgn_name(config, timestamp, x) for x in range(runner_cnt)]
@@ -1218,6 +1340,13 @@ def safe_download_engine(config, branch, net_path):
     commit_sha  = config.workload['test'][branch]['sha']
     source      = config.workload['test'][branch]['source']
     private     = config.workload['test'][branch]['private']
+
+    # Local engines are found on this machine, never built
+    if config.workload['test'][branch].get('local'):
+        if not (path := locate_local_engine(config, engine, branch_name)):
+            config.blacklist.append(config.workload['test']['id'])
+            raise Exception('Local binary %s for %s not found' % (branch_name, engine))
+        return path
 
     bin_name = utils.engine_binary_name(engine, commit_sha, net_path)
     out_path = os.path.join('Engines', bin_name)
@@ -1267,7 +1396,10 @@ def safe_run_benchmarks(config, branch, engine):
 
     try:
         print('\nRunning %dx Benchmarks for %s' % (config.threads, name))
-        speed, nodes = bench.run_benchmark(binary, config.threads, 1, expected)
+        if config.workload['test'][branch].get('protocol', 'uci') == 'usi':
+            speed, nodes = run_usi_benchmark(config, branch, engine, expected)
+        else:
+            speed, nodes = bench.run_benchmark(binary, config.threads, 1, expected)
 
     except utils.OpenBenchBadBenchException as error:
         ServerReporter.report_bad_bench(config, error.message)
@@ -1277,6 +1409,27 @@ def safe_run_benchmarks(config, branch, engine):
     print('Speed for %s is %d' % (name, speed))
     return speed
 
+
+def run_usi_benchmark(config, branch, binary, expected):
+
+    # USI has no "bench" command: usi_runner.py searches fixed positions to a fixed depth, on all threads at once
+    cmd  = [sys.executable, 'usi_runner.py', 'bench', '--cmd', binary, '--threads', str(config.threads),
+            '--options', config.workload['test'][branch]['options']]
+    out  = subprocess.run(cmd, stdout=PIPE, stderr=STDOUT, timeout=1800).stdout.decode('utf-8', 'replace')
+    runs = re.findall(r'^(\S+) nodes (\S+) nps', out, re.MULTILINE)
+
+    engine = os.path.basename(binary)
+    if len(runs) != config.threads or any(not n.isdigit() or not s.isdigit() for n, s in runs):
+        raise utils.OpenBenchBadBenchException('[%s] Failed to Execute Benchmark' % (engine))
+
+    benches, speeds = [int(n) for n, s in runs], [int(s) for n, s in runs]
+    if len(set(benches)) != 1:
+        raise utils.OpenBenchBadBenchException('[%s] Non-Deterministic Benches' % (engine))
+
+    if expected and expected != benches[0]:
+        raise utils.OpenBenchBadBenchException('[%s] Wrong Bench: %d' % (engine, benches[0]))
+
+    return sum(speeds) // len(speeds), benches[0]
 
 def build_runner_command(config, dev_cmd, base_cmd, scale_factor, timestamp, runner_idx):
 
@@ -1294,6 +1447,7 @@ def run_and_parse_runner(config, command, runner_idx, results_queue, abort_flag)
 
     print('\n[#%d] Launching match runner...\n%s\n' % (runner_idx, command))
     runner = Popen(shlex.split(command), stdout=PIPE)
+    RUNNERS.append(runner)
 
     results = {
 
@@ -1381,6 +1535,8 @@ def parse_arguments(client_args):
     p.add_argument(      '--noisy'   , help='Reject time-based workloads' , action='store_true')
     p.add_argument(      '--focus'   , help='Prefer certain engine(s)'    , nargs='+'          )
     p.add_argument(      '--only'    , help='Only help certain engine(s)' , nargs='+'          )
+    p.add_argument(      '--local-engine', help='NAME=DIR of prebuilt binaries for engine NAME', action='append')
+    p.add_argument(      '--local-books' , help='Directory holding local:<file> opening books' , required=False)
 
     # Ignore unknown arguments ( from client )
     worker_args, unknown    = p.parse_known_args()

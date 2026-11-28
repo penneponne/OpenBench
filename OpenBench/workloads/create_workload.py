@@ -321,6 +321,10 @@ def branch_is_out_of_date(workload):
     if workload.dev_engine != workload.base_engine:
         return False
 
+    # Local engines have no repository to compare in
+    if workload.dev.source.startswith('local:'):
+        return False
+
     # Format the request to the Github endpoint
     base = 'https://api.github.com/repos/'
     base = workload.dev_repo.replace('github.com', 'api.github.com/repos')

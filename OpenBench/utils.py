@@ -385,9 +385,13 @@ def book_verify(request):
     if not re.match(r'^[0-9a-f]{64}$', request.POST['sha']):
         return 'Sha must be a 64 digit lowercase hex digest'
 
+    # "local:<file>" books are copied by each worker from its --local-books directory
+    if re.match(r'^local:[A-Za-z0-9_+-][A-Za-z0-9_.+-]{0,63}$', request.POST['source']):
+        return None
+
     required_path = 'https://raw.githubusercontent.com/'
     if not request.POST['source'].startswith(required_path):
-        return 'Sources must start with %s' % (required_path)
+        return 'Sources must start with %s, or be local:<file>' % (required_path)
 
     return None
 
@@ -441,9 +445,13 @@ def book_delete(request, book):
 
 def engine_verify(request, name):
 
-    # Sources are Github repos, which is where the Client clones the Engine from
-    if not request.POST['source'].startswith('https://github.com/'):
-        return 'Sources must start with https://github.com/'
+    # Sources are Github repos, which is where the Client clones the Engine from,
+    # or "local:" for binaries that each worker keeps on its own disk
+    if not request.POST['source'].startswith(('https://github.com/', 'local:')):
+        return 'Sources must start with https://github.com/, or be local:'
+
+    if request.POST.get('protocol', 'uci') not in ('uci', 'usi'):
+        return 'Protocol must be uci or usi'
 
     try: assert int(request.POST['nps']) > 0
     except: return 'NPS must be a positive integer'
@@ -458,7 +466,7 @@ def engine_verify(request, name):
             return error
 
     # Private Engines are cloned using a token kept in Config/credentials.<name>
-    if request.POST['private'] == 'TRUE' and not read_git_credentials(name):
+    if request.POST['private'] == 'TRUE' and not request.POST['source'].startswith('local:') and not read_git_credentials(name):
         return 'Private Engines require a Config/credentials.%s file' % (name.replace(' ', '').lower())
 
     return None
@@ -474,6 +482,7 @@ def engine_fields(request):
         'enabled'         : request.POST['enabled'] == 'TRUE',
         'nps'             : int(request.POST['nps']),
         'source'          : request.POST['source'],
+        'protocol'        : request.POST.get('protocol', 'uci'),
         'build_path'      : request.POST['build_path'],
         'build_compilers' : request.POST['build_compilers'],
         'build_cpuflags'  : request.POST['build_cpuflags'],

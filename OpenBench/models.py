@@ -60,6 +60,9 @@ class EngineConfig(Model):
     source  = CharField(max_length=1024)
     enabled = BooleanField(default=True)
 
+    # Engine protocol: 'uci' (chess, played by fastchess) or 'usi' (shogi, played by Client/usi_runner.py)
+    protocol = CharField(max_length=8, default='uci')
+
     # Space seperated lists, kept as strings for the sake of the edit forms
     build_path      = CharField(max_length=64, blank=True)
     build_compilers = CharField(max_length=64, blank=True)
@@ -71,6 +74,11 @@ class EngineConfig(Model):
 
     def __str__(self):
         return self.name
+
+    def is_local(self):
+        # "local:" sources are binaries that each worker finds on its own disk (--local-engine NAME=DIR);
+        # nothing is built or downloaded, so no source code has to be published anywhere
+        return self.source.startswith('local:')
 
     def build(self):
         return {

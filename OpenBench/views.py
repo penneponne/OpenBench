@@ -741,7 +741,8 @@ def client_get_build_info(request):
 
     data = {}
     for config in EngineConfig.objects.all():
-        data[config.name] = { **config.build(), 'private' : config.private }
+        data[config.name] = { **config.build(), 'private' : config.private,
+                              'protocol' : config.protocol, 'local' : config.is_local() }
     return JsonResponse(data)
 
 @csrf_exempt
@@ -777,6 +778,12 @@ def client_worker_info(request):
 
         # Must have all CPU flags, for both Public and Private engines
         if any([flag not in machine.info['cpu_flags'] for flag in build['cpuflags']]):
+            continue
+
+        # Local engines: the Machine must have told us where it keeps the binaries
+        if config.is_local():
+            if config.name in machine.info.get('local_engines', []) and machine.info['os_name'] in build['systems']:
+                machine.info['supported'].append(config.name)
             continue
 
         # Private engines must have, or think they have, a Git Token

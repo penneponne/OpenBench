@@ -55,6 +55,7 @@ def verify_workload(request, workload_type):
 
     if workload_type == 'TEST':
         verify_test_creation(errors, request)
+        verify_same_protocol(errors, request)
         dev  = collect_github_info(errors, request, 'dev')
         base = collect_github_info(errors, request, 'base')
         return errors, (dev, base)
@@ -66,6 +67,7 @@ def verify_workload(request, workload_type):
 
     if workload_type == 'DATAGEN':
         verify_datagen_creation(errors, request)
+        verify_same_protocol(errors, request)
         dev  = collect_github_info(errors, request, 'dev')
         base = collect_github_info(errors, request, 'base')
         return errors, (dev, base)
@@ -289,7 +291,19 @@ def verify_draw_adj(errors, request, field):
         assert re.match('movenumber=[0-9]+ movecount=[0-9]+ score=[0-9]+', content)
     except: errors.append('Invalid Draw Adjudication Setting. Try "None"?')
 
+def verify_same_protocol(errors, request):
+    # One match runner plays both engines, so they must speak the same protocol (UCI or USI)
+    configs = [EngineConfig.objects.filter(name=request.POST.get(f, '')).first() for f in ('dev_engine', 'base_engine')]
+    if all(configs) and configs[0].protocol != configs[1].protocol:
+        errors.append('Dev and Base Engines use different protocols')
+
+def engine_is_local(request, field):
+    config = EngineConfig.objects.filter(name=request.POST.get('%s_engine' % (field.split('_')[0]), '')).first()
+    return bool(config and config.is_local())
+
 def verify_github_repo(errors, request, field):
+    if engine_is_local(request, field):
+        return # Local engines have no repository
     pattern = r'^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+\/?$'
     try: assert re.match(pattern, request.POST[field])
     except: errors.append('Sources must be found on https://github.com/<User>/<Repo>')
@@ -400,7 +414,27 @@ def verify_scale_method(errors, request, field):
         errors.append('Unknown Scale Method. Expected one of {%s}.' % (', '.join(choices)))
 
 
+def collect_local_info(errors, request, field):
+
+    # Local engines: the "branch" names a binary that workers find on their own disk
+    # (<dir>/<branch>, <dir>/<branch>.exe, or a directory <dir>/<branch>/ holding one executable)
+    branch = request.POST['{0}_branch'.format(field)].strip()
+    if not re.match(r'^[A-Za-z0-9_+-][A-Za-z0-9_.+-]{0,63}$', branch):
+        errors.append('Local binary names are 1-64 of [A-Za-z0-9_.+-], not starting with a dot')
+        return
+
+    # A bench is optional for local engines; 0 skips the check on the workers
+    try: bench = int(request.POST.get('{0}_bench'.format(field)) or 0)
+    except ValueError:
+        errors.append('Bench must be an integer')
+        return
+
+    return ('local:' + branch, branch, branch, bench, '')
+
 def collect_github_info(errors, request, field):
+
+    if engine_is_local(request, field + '_engine'):
+        return collect_local_info(errors, request, field)
 
     # Get branch name / commit sha / tag, and the API path for it
     branch = request.POST['{0}_branch'.format(field)]
