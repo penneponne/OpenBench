@@ -259,6 +259,10 @@ def verify_engine(errors, request, field, field_name):
     except: errors.append('{0} was not found in the configuration'.format(field_name))
 
 def verify_book(errors, request, field, field_name):
+    # USI engines may play without a book: every game then starts from the initial position (Client/usi_runner.py)
+    config = EngineConfig.objects.filter(name=request.POST.get('dev_engine', '')).first()
+    if request.POST.get(field) == 'NONE' and config and config.protocol == 'usi':
+        return
     try: assert Book.objects.filter(name=request.POST[field], enabled=True).exists()
     except: errors.append('{0} was not found in the configuration'.format(field_name))
 

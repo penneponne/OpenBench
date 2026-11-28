@@ -548,6 +548,10 @@ class MatchRunner:
 
         # Can handle EPD and PGN Books, which must be specified
         book_name   = config.workload['test']['book']['name']
+
+        # No book (USI tests may have none): the runner starts every game from the initial position
+        if book_name.upper() == 'NONE':
+            return ''
         book_suffix = book_name.split('.')[-1]
 
         # Start position is determined partially by runner index
@@ -886,7 +890,7 @@ def prepare_local_book(config):
 
     # "local:<file>" books are copied from --local-books, and then sha-checked like any download
     book   = config.workload['test']['book']
-    source = book['source']
+    source = book['source'] or ''
     if not source.startswith('local:') or os.path.exists(os.path.join('Books', book['name'])):
         return
 

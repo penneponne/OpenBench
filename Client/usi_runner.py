@@ -459,11 +459,13 @@ def pgn_text(game_no, white, black, result, term, record, start_sfen, tcs):
 
 def run_match(cfg):
     specs  = cfg['engines']
-    book   = load_book(cfg['openings']['file'])
+    # without -openings every game starts from the initial position
+    opens  = cfg.get('openings', {})
+    book   = load_book(opens['file']) if 'file' in opens else ['startpos']
     order  = list(range(len(book)))
-    if cfg['openings'].get('order', 'random') == 'random':
+    if opens.get('order', 'random') == 'random':
         random.Random(cfg.get('srand', 0)).shuffle(order)
-    start  = int(cfg['openings'].get('start', 1)) - 1
+    start  = int(opens.get('start', 1)) - 1
     pairs  = cfg['rounds'] if cfg['games'] == 2 else (cfg['rounds'] + 1) // 2
     total  = cfg['rounds'] * cfg['games']
     pgn    = cfg.get('pgnout', {}).get('file')
