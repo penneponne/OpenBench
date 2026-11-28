@@ -49,11 +49,10 @@ cd "$SRC"
 "$VENV/bin/python" manage.py collectstatic --noinput -v 0
 
 echo "[5/6] web app"
-code=$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" "$API/webapps/$DOMAIN/")
-if [ "$code" = 404 ]; then
+# a missing web app answers 403 (not 404) on GET .../webapps/<domain>/, so look for it in the list
+apps=$(curl -sf -H "$AUTH" "$API/webapps/") || { echo "API refused $API/webapps/ (token or API host wrong?)"; exit 1; }
+if ! echo "$apps" | grep -q "\"domain_name\": *\"$DOMAIN\""; then
     curl -sf -H "$AUTH" -X POST "$API/webapps/" -d domain_name="$DOMAIN" -d python_version="$PYVER" > /dev/null
-elif [ "$code" != 200 ]; then
-    echo "API answered $code for $API/webapps/$DOMAIN/ (token or API host wrong?)"; exit 1
 fi
 curl -sf -H "$AUTH" -X PATCH "$API/webapps/$DOMAIN/" \
      -d virtualenv_path="$VENV" -d source_directory="$SRC" -d force_https=true > /dev/null
