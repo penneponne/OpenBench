@@ -20,3 +20,6 @@ Media/Events/*
 
 *.lock
 *.epd
+
+OpenSite/local_settings.py
+staticfiles/

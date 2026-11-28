@@ -1,6 +1,6 @@
 {
     "client_version"     : 55,
-    "client_repo_url"    : "https://github.com/AndyGrant/OpenBench",
+    "client_repo_url"    : "https://github.com/penneponne/OpenBench",
     "client_repo_ref"    : "master",
 
     "fastchess_min_version" : "1.8.1",
@@ -8,8 +8,8 @@
     "fastchess_repo_ref"    : "master",
 
     "use_cross_approval"          : false,
-    "require_login_to_view"       : false,
-    "require_manual_registration" : false,
+    "require_login_to_view"       : true,
+    "require_manual_registration" : true,
     "balance_engine_throughputs"  : false,
 
     "use_x_accel_redirect"  : false,

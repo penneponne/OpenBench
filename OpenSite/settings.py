@@ -132,3 +132,10 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/2.0/howto/static-files/
 
 STATIC_URL = '/static/'
+
+# Host-local overrides (secret key, DEBUG, hosts, STATIC_ROOT): OpenSite/local_settings.py, written once by
+# Scripts/pa_setup.sh on the server and git-ignored, so no secret is committed and upstream merges stay clean.
+try:
+    from OpenSite.local_settings import *
+except ImportError:
+    pass
