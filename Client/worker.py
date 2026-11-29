@@ -62,7 +62,7 @@ from client import try_forever
 
 ## Basic configuration of the Client. These timeouts can be changed at will
 
-CLIENT_VERSION   = 56 # Client version to send to the Server
+CLIENT_VERSION   = 57 # Client version to send to the Server
 TIMEOUT_HTTP     = 30 # Timeout in seconds for HTTP requests
 TIMEOUT_ERROR    = 60 # Timeout in seconds when any errors are thrown
 TIMEOUT_WORKLOAD = 60 # Timeout in seconds between workload requests
@@ -411,13 +411,13 @@ class ServerReporter:
             ordered_parameters = sorted(config.workload['spsa'].items(), key=lambda kv: kv[1]['index'])
             ordered_delta = [0] * len(ordered_parameters)
             ordered_grad  = [0] * len(ordered_parameters)
-            result_sq_sum = 0
+            unit_sums     = {}
 
             for batch in batches:
 
                 # Pairs can be added one at a time, or in bulk
                 result = batch['trinomial'][2] - batch['trinomial'][0]
-                result_sq_sum += result * result
+                unit_sums[batch['runner_idx']] = unit_sums.get(batch['runner_idx'], 0) + result
 
                 for index, (name, param) in enumerate(ordered_parameters):
                     delta = param['r'] * param['c'] * result * param['flip'][batch['runner_idx']]
@@ -426,9 +426,11 @@ class ServerReporter:
 
             payload['spsa_delta'] = json.dumps(ordered_delta)
 
-            # For per-parameter z-scores on the server: z = sum(result x flip) / sqrt(sum(result^2))
+            # For per-parameter z-scores on the server: z = sum(result x flip) / sqrt(sum(result^2)).
+            # Every game a runner plays in a workload uses that runner's one flip vector, so the
+            # independent unit is the runner: square each runner's summed result, not each batch's.
             payload['spsa_grad']  = json.dumps(ordered_grad)
-            payload['spsa_r2']    = str(result_sq_sum)
+            payload['spsa_r2']    = str(sum(x * x for x in unit_sums.values()))
 
         return ServerReporter.report(config, 'clientSubmitResults', payload)
 
