@@ -89,6 +89,18 @@ def create_spsa_run(workload, request):
     SPSAParameter.objects.bulk_create(params)
     return spsa_run
 
+def spsa_zscores(workload):
+
+    # z = sum(result x flip) / sqrt(sum(result^2)) per parameter: the sign test of SPSA's own gradient estimate,
+    # about N(0, 1) for a parameter with no effect. Raw float values, so a tune with r_end = 0 is a screen.
+    spsa_run = workload.spsa_run
+    denom    = spsa_run.r2sum ** 0.5
+    lines    = ['# games %d, r2sum %.1f' % (workload.games, spsa_run.r2sum), 'Name,Z,Zsum,Value,Start']
+    for param in spsa_run.parameters.order_by('index'):
+        z = param.zsum / denom if denom else 0.0
+        lines.append('%s,%.4f,%.1f,%.6f,%s' % (param.name, z, param.zsum, param.value, param.start))
+    return chr(10).join(lines)
+
 def spsa_param_digest(workload):
 
     # C & R, as if we were being assigned a workload right now

@@ -405,6 +405,7 @@ class SPSARun(Model):
     iterations = IntegerField()
     pairs_per  = IntegerField()
     a_ratio    = FloatField()
+    r2sum      = FloatField(default=0.0) # Sum of squared batch results, for z-scores
 
 class SPSAParameter(Model):
 
@@ -422,3 +423,4 @@ class SPSAParameter(Model):
 
     c_value   = FloatField() # Constants pre-computed for speed
     a_value   = FloatField()
+    zsum      = FloatField(default=0.0) # Sum of batch result x flip, for z-scores

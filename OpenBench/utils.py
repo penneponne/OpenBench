@@ -556,6 +556,11 @@ def update_test(request, machine):
     raw_spsa_delta = request.POST.get('spsa_delta', '')
     spsa_delta     = json.loads(raw_spsa_delta) if raw_spsa_delta else []
 
+    # SPSA z-score sums; only sent by newer workers
+    raw_spsa_grad  = request.POST.get('spsa_grad', '')
+    spsa_grad      = json.loads(raw_spsa_grad) if raw_spsa_grad else []
+    spsa_r2        = float(request.POST.get('spsa_r2', '0') or 0)
+
     with transaction.atomic():
 
         # MASSIVE risk for concurrent access to the Test. select_for_update() will lock the row,
@@ -616,8 +621,16 @@ def update_test(request, machine):
             for delta, param in zip(spsa_delta, parameters):
                 param.value = max(param.min_value, min(param.max_value, param.value + delta))
 
+            # Running sums for per-parameter z-scores
+            for grad, param in zip(spsa_grad, parameters):
+                param.zsum += grad
+
+            if spsa_grad and len(spsa_grad) == len(parameters):
+                test.spsa_run.r2sum += spsa_r2
+                test.spsa_run.save(update_fields=['r2sum'])
+
             # Bulk update to fire off all the .save()s
-            SPSAParameter.objects.bulk_update(parameters, ['value'])
+            SPSAParameter.objects.bulk_update(parameters, ['value', 'zsum'])
 
             test.finished = test.games >= 2 * test.spsa_run.pairs_per * test.spsa_run.iterations
 

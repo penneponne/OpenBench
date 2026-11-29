@@ -410,17 +410,25 @@ class ServerReporter:
             # Server expects a delta vector, already ordered by Parameter index
             ordered_parameters = sorted(config.workload['spsa'].items(), key=lambda kv: kv[1]['index'])
             ordered_delta = [0] * len(ordered_parameters)
+            ordered_grad  = [0] * len(ordered_parameters)
+            result_sq_sum = 0
 
             for batch in batches:
 
                 # Pairs can be added one at a time, or in bulk
                 result = batch['trinomial'][2] - batch['trinomial'][0]
+                result_sq_sum += result * result
 
                 for index, (name, param) in enumerate(ordered_parameters):
                     delta = param['r'] * param['c'] * result * param['flip'][batch['runner_idx']]
                     ordered_delta[index] = ordered_delta[index] + delta
+                    ordered_grad[index]  = ordered_grad[index] + result * param['flip'][batch['runner_idx']]
 
             payload['spsa_delta'] = json.dumps(ordered_delta)
+
+            # For per-parameter z-scores on the server: z = sum(result x flip) / sqrt(sum(result^2))
+            payload['spsa_grad']  = json.dumps(ordered_grad)
+            payload['spsa_r2']    = str(result_sq_sum)
 
         return ServerReporter.report(config, 'clientSubmitResults', payload)
 

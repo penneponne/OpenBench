@@ -372,8 +372,9 @@ def verify_spsa_inputs(errors, request, field):
             if data_type.strip() == 'float' and float(c) <= 0.00:
                 errors.append('C for floats must be > 0.00, for %s' % (name))
 
-            if float(r) <= 0.00:
-                errors.append('R must be > 0.00, for %s' % (name))
+            # R = 0 holds a parameter at its start: the tune is then a screen, read through /api/spsa/<id>/zscores/
+            if float(r) < 0.00:
+                errors.append('R must be >= 0.00, for %s' % (name))
 
     except:
         traceback.print_exc()
