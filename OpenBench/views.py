@@ -18,7 +18,7 @@
 #                                                                             #
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 
-import csv, io, os, json, secrets
+import csv, io, os, json, re, secrets
 
 import django.http
 import django.shortcuts
@@ -99,6 +99,7 @@ def render(request, template, content={}, always_allow=False, error=None, warnin
         request.session['status_message'] = status
 
     response = django.shortcuts.render(request, 'OpenBench/{0}'.format(template), data)
+    response['X-Robots-Tag'] = 'noindex, nofollow'   # open to view, but kept out of search engines
 
     for key in ['status_message', 'warning_message', 'error_message']:
         if key in request.session: del request.session[key]
@@ -118,12 +119,28 @@ def redirect(request, destination, error=None, warning=None, status=None):
 
     return django.http.HttpResponseRedirect(destination)
 
-def authenticate(request, requireEnabled=False):
+GUEST_USERNAME = 'guest'
+
+def guest_user():
+
+    # One shared account for workers that send no credentials. It can not log in to
+    # the website, and an admin may disable it like any other account
+    user, created = User.objects.get_or_create(username=GUEST_USERNAME)
+    if created:
+        user.set_unusable_password(); user.save()
+    Profile.objects.get_or_create(user=user, defaults={ 'enabled' : True })
+    return user
+
+def authenticate(request, requireEnabled=False, guest_ok=False):
 
     try:
-        user = django.contrib.auth.authenticate(
-            username = request.POST['username'],
-            password = request.POST['password'])
+        if guest_ok and OPENBENCH_CONFIG.get('allow_guest_workers') and not request.POST.get('username'):
+            user = guest_user()
+
+        else:
+            user = django.contrib.auth.authenticate(
+                username = request.POST['username'],
+                password = request.POST['password'])
 
         if requireEnabled:
             profile = OpenBench.models.Profile.objects.get(user=user)
@@ -143,27 +160,33 @@ def authenticate(request, requireEnabled=False):
 
 def register(request):
 
-    if request.method == 'GET':
-        if not OPENBENCH_CONFIG['require_manual_registration']:
-            return render(request, 'register.html', always_allow=True)
+    # Same gate for GET and POST: a POST used to create users even with manual registration
+    if OPENBENCH_CONFIG['require_manual_registration']:
         return redirect(request, '/login/', error=ERROR_MESSAGES['manual_registration'])
 
-    if request.POST['password1'] != request.POST['password2']:
+    if request.method == 'GET':
+        return render(request, 'register.html', always_allow=True)
+
+    username = request.POST.get('username', '').strip()
+    password = request.POST.get('password1', '')
+    email    = request.POST.get('email', '').strip()
+
+    if not password:
+        return redirect(request, '/register/', error='A password is needed to log in later')
+
+    if request.POST.get('password2') and request.POST['password2'] != password:
         return redirect(request, '/register/', error='Passwords do not match')
 
-    if not request.POST['username'].isalnum():
-        return redirect(request, '/register/', error='Alpha-numeric usernames Only')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', username):
+        return redirect(request, '/register/', error='Usernames use letters, digits, _ and - only')
 
-    if User.objects.filter(username=request.POST['username']):
+    if username.lower() == GUEST_USERNAME or User.objects.filter(username__iexact=username).exists():
         return redirect(request, '/register/', error='That username is already taken')
 
-    email    = request.POST['email']
-    username = request.POST['username']
-    password = request.POST['password1']
-
+    # Open registration: the account is enabled at once (no approval step)
     user = User.objects.create_user(username, email, password)
     django.contrib.auth.login(request, user)
-    Profile.objects.create(user=user)
+    Profile.objects.create(user=user, enabled=True)
 
     return redirect(request, '/index/')
 
@@ -748,10 +771,15 @@ def client_get_build_info(request):
 @csrf_exempt
 def client_worker_info(request):
 
-    # Verify the User's credentials
-    try: user = authenticate(request, True)
+    # Verify the User's credentials (none = guest worker, when the server allows it)
+    try: user = authenticate(request, True, guest_ok=True)
     except UnableToAuthenticate:
         return JsonResponse({ 'error' : 'Bad Credentials' })
+
+    # Local engines run binaries that never leave their owners' machines, so only trusted
+    # accounts get them: anyone else could only send results for games never played
+    profile = Profile.objects.get(user=user)
+    trusted = profile.approver or user.username in OPENBENCH_CONFIG.get('local_engine_users', [])
 
     # Request update before creating a machine
     info         = json.loads(request.POST['system_info'])
@@ -782,7 +810,7 @@ def client_worker_info(request):
 
         # Local engines: the Machine must have told us where it keeps the binaries
         if config.is_local():
-            if config.name in machine.info.get('local_engines', []) and machine.info['os_name'] in build['systems']:
+            if trusted and config.name in machine.info.get('local_engines', []) and machine.info['os_name'] in build['systems']:
                 machine.info['supported'].append(config.name)
             continue
 
@@ -811,7 +839,7 @@ def client_worker_info(request):
 def client_get_network(request, engine, name):
 
     # Verify the User's credentials
-    try: django.contrib.auth.login(request, authenticate(request, True))
+    try: django.contrib.auth.login(request, authenticate(request, True, guest_ok=True))
     except UnableToAuthenticate: return HttpResponse('Bad Credentials')
 
     # Return the requested Neural Network file for the Client

@@ -80,13 +80,12 @@ def custom_help(default_help):
 
 def parse_arguments():
 
-    # We can use ENV variables for the Username, Passwords, and Servers
-    req_user   = 'OPENBENCH_USERNAME' not in os.environ
-    req_pass   = 'OPENBENCH_PASSWORD' not in os.environ
+    # We can use ENV variables for the Username, Passwords, and Servers. Without a
+    # Username the worker joins as a guest, if the server allows guest workers
     req_server = 'OPENBENCH_SERVER'   not in os.environ
 
-    help_user   = 'Username. May also be provided via OPENBENCH_USERNAME environment variable'
-    help_pass   = 'Password. May also be provided via OPENBENCH_PASSWORD environment variable'
+    help_user   = 'Username (none = guest). May also be provided via OPENBENCH_USERNAME environment variable'
+    help_pass   = 'Password (none = guest). May also be provided via OPENBENCH_PASSWORD environment variable'
     help_server = 'Server URL. May also be provided via OPENBENCH_SERVER environment variable'
 
     # Pretty formatting
@@ -96,8 +95,8 @@ def parse_arguments():
     )
 
     # Create and parse all arguments into a raw format
-    p.add_argument('-U', '--username'           , help=help_user                , required=req_user  )
-    p.add_argument('-P', '--password'           , help=help_pass                , required=req_pass  )
+    p.add_argument('-U', '--username'           , help=help_user                , default=''         )
+    p.add_argument('-P', '--password'           , help=help_pass                , default=''         )
     p.add_argument('-S', '--server'             , help=help_server              , required=req_server)
     p.add_argument(      '--clean'              , help='Force New Client'       , action='store_true')
     p.add_argument(      '--no-client-downloads', help='NEVER download a client', action='store_true')
@@ -107,8 +106,8 @@ def parse_arguments():
 
     # Replace with ENV variables if needed
     args, unknown = p.parse_known_args()
-    args.username = args.username if args.username else os.environ['OPENBENCH_USERNAME']
-    args.password = args.password if args.password else os.environ['OPENBENCH_PASSWORD']
+    args.username = args.username if args.username else os.environ.get('OPENBENCH_USERNAME', '')
+    args.password = args.password if args.password else os.environ.get('OPENBENCH_PASSWORD', '')
     args.server   = args.server   if args.server   else os.environ['OPENBENCH_SERVER'  ]
 
     return args
