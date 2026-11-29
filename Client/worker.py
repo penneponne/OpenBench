@@ -62,7 +62,7 @@ from client import try_forever
 
 ## Basic configuration of the Client. These timeouts can be changed at will
 
-CLIENT_VERSION   = 57 # Client version to send to the Server
+CLIENT_VERSION   = 58 # Client version to send to the Server
 TIMEOUT_HTTP     = 30 # Timeout in seconds for HTTP requests
 TIMEOUT_ERROR    = 60 # Timeout in seconds when any errors are thrown
 TIMEOUT_WORKLOAD = 60 # Timeout in seconds between workload requests
@@ -1051,8 +1051,13 @@ def determine_scale_factor(config, dev_name, base_name):
 
     dev_factor = base_factor = None
 
+    # No scaling: the time control is played as written (benchmarks still run and are reported)
+    if config.workload['test']['scale_method'] == 'NONE':
+        factor = 1.0
+        print ('\nScale Factor (None): %.4f' % (factor))
+
     # Scaling is only done relative to the Dev Engine
-    if config.workload['test']['scale_method'] == 'DEV':
+    elif config.workload['test']['scale_method'] == 'DEV':
         factor = config.workload['test']['scale_nps'] / dev_nps
         print ('\nScale Factor (Using Dev): %.4f' % (factor))
 

@@ -197,6 +197,7 @@ class Test(Model):
         DEV  = 'DEV' , 'DEV'
         BASE = 'BASE', 'BASE'
         BOTH = 'BOTH', 'BOTH'
+        NONE = 'NONE', 'NONE'   # fixed time control: no nps scaling (factor 1.0)
 
     # Misc information
     author      = CharField(max_length=64)
