@@ -20,6 +20,7 @@
 
 import argparse
 import cpuinfo
+import hashlib
 import importlib
 import json
 import multiprocessing
@@ -108,6 +109,8 @@ class Configuration:
         self.syzygy_max     = 2
         self.blacklist      = []
         self.local_engines  = []
+        self.bundles        = {} # Engine -> base URL of its served bundle (see bundle_base)
+        self.bundle_sums    = {} # Base URL -> { file : sha256 } from its SHA256SUMS
         self.fastchess_ver  = None
 
         self.process_args(args)   # Rest of the command line settings
@@ -141,8 +144,9 @@ class Configuration:
 
     def check_requirements(self):
 
-        # Workers given --local-engine can run without build tools (USI engines only, see usi_runner.py)
-        need_tools = not self.local_dirs
+        # USI engines from --local-engine or a served bundle need no build tools (usi_runner.py plays them).
+        # Which engines the server offers is known only later: server_configure_worker() exits if none is playable
+        need_tools = False
 
         # Verify that we have make installed
         print('\nLooking for Make... [v%s]' % locate_utility('make', force_exit=need_tools, report_error=need_tools))
@@ -242,9 +246,18 @@ class Configuration:
         print ('\nScanning for Local Engines...')
 
         # Local engines we were given a directory for, and can play: USI via usi_runner.py, UCI via fastchess
+        self.local_engines = []
         for engine, build_info in data.items():
             if not build_info.get('local'): continue
             playable = build_info.get('protocol') == 'usi' or self.fastchess_ver
+
+            # No --local-engine directory: the engine's build path may name a bundle to download from
+            base = bundle_base(build_info.get('path', ''))
+            if engine not in self.local_dirs and base and LOCAL_NAME.match(engine):
+                self.local_dirs[engine] = os.path.join('Engines', 'bundle-' + engine)
+                self.bundles[engine]    = base
+                os.makedirs(self.local_dirs[engine], exist_ok=True)
+
             if engine in self.local_dirs and playable:
                 self.local_engines.append(engine)
             print('%-16s | %s' % (engine, self.local_dirs.get(engine, 'Missing') if playable else 'No match runner'))
@@ -575,7 +588,7 @@ class MatchRunner:
     def engine_settings(config, command, branch, scale_factor, runner_idx):
 
         # Extract configuration from the Workload
-        options = config.workload['test'][branch]['options']
+        options = bundle_options(config, branch)
         engine  = config.workload['test'][branch]['engine']
         syzygy  = config.workload['test']['syzygy_wdl']
 
@@ -894,7 +907,97 @@ def locate_local_engine(config, engine, name):
         if len(found) == 1:
             return os.path.abspath(os.path.join(path, found[0]))
 
+    # Bundle engines: download the binary from the served bundle
+    if engine in config.bundles:
+        if fetched := bundle_fetch(config, engine, name + ('.exe' if IS_WINDOWS else '')):
+            if not IS_WINDOWS: os.chmod(fetched, 0o755)
+            return os.path.abspath(fetched)
+
     return None
+
+def bundle_base(path):
+
+    # An engine bundle is a directory of prebuilt files behind one URL, with a SHA256SUMS list:
+    # "gh:OWNER/REPO/TAG" (a GitHub release; short enough for the 64-character build path) or "https://..."
+    if re.fullmatch(r'gh:[\w.-]+/[\w.-]+/[\w.+-]+', path):
+        return 'https://github.com/%s/%s/releases/download/%s' % tuple(path[3:].split('/'))
+    if path.startswith('https://'):
+        return path.rstrip('/')
+    return None
+
+def bundle_net_name(path):
+
+    # Last component of an EvalDir path, Windows or POSIX
+    return re.split(r'[\\/]', path.rstrip('\\/'))[-1]
+
+def bundle_options(config, branch):
+
+    # Bundle engines: EvalDir names a net directory on its owner's disk. Here that directory sits beside
+    # the binary (prepare_bundle_nets), and the engine resolves a relative EvalDir from its own directory
+    options = config.workload['test'][branch]['options']
+    if config.workload['test'][branch]['engine'] in config.bundles:
+        options = re.sub(r'\bEvalDir=(\S+)', lambda m: 'EvalDir=' + bundle_net_name(m.group(1)), options)
+    return options
+
+def bundle_fetch(config, engine, fname):
+
+    # Download <base>/<fname> into the bundle directory. Only files listed in <base>/SHA256SUMS are taken,
+    # and only when the download's sha256 matches the list. Returns the path, or None if not listed
+    base = config.bundles[engine]
+    if not LOCAL_NAME.match(fname):
+        return None
+
+    sums = config.bundle_sums.get(base, {})
+    if fname not in sums: # Fetch the list once per session, and again whenever it lacks a file
+        text = requests.get(base + '/SHA256SUMS', timeout=TIMEOUT_HTTP)
+        text.raise_for_status()
+        rows = [line.split(None, 1) for line in text.text.splitlines() if line.strip()]
+        sums = config.bundle_sums[base] = { name.strip().lstrip('*') : sha.lower() for sha, name in rows }
+
+    if fname not in sums:
+        return None
+
+    print ('Fetching %s/%s' % (base, fname))
+    dest, digest = os.path.join(config.local_dirs[engine], fname), hashlib.sha256()
+    with requests.get(base + '/' + fname, stream=True, timeout=TIMEOUT_HTTP) as response:
+        response.raise_for_status()
+        with open(dest + '.part', 'wb') as fout:
+            for chunk in response.iter_content(1 << 20):
+                fout.write(chunk); digest.update(chunk)
+
+    if digest.hexdigest() != sums[fname]:
+        os.remove(dest + '.part')
+        raise Exception('Bundle file %s does not match its sha256' % (fname))
+
+    os.replace(dest + '.part', dest)
+    return dest
+
+def prepare_bundle_nets(config):
+
+    # Bundle engines get the net directory their EvalDir names, from <base>/<name>.zip, unpacked beside the binary
+    for branch in ['dev', 'base']:
+
+        engine = config.workload['test'][branch]['engine']
+        if engine not in config.bundles: continue
+
+        for path in re.findall(r'\bEvalDir=(\S+)', config.workload['test'][branch]['options']):
+
+            name = bundle_net_name(path)
+            dest = os.path.join(config.local_dirs[engine], name)
+            if os.path.isdir(dest): continue
+
+            if not (zip_path := bundle_fetch(config, engine, name + '.zip')):
+                config.blacklist.append(config.workload['test']['id'])
+                raise Exception('Net %s for %s is not in its bundle' % (name, engine))
+
+            with zipfile.ZipFile(zip_path) as zip_file:
+                if any(os.path.isabs(f) or '..' in re.split(r'[\\/]', f) for f in zip_file.namelist()):
+                    raise Exception('Bundle file %s.zip has unsafe paths' % (name))
+                shutil.rmtree(dest + '.part', ignore_errors=True)
+                zip_file.extractall(dest + '.part')
+
+            os.replace(dest + '.part', dest)
+            os.remove(zip_path)
 
 def prepare_local_book(config):
 
@@ -905,10 +1008,15 @@ def prepare_local_book(config):
         return
 
     fname = source[len('local:'):]
-    if not config.local_books or not LOCAL_NAME.match(fname) or not os.path.isfile(os.path.join(config.local_books, fname)):
-        raise utils.OpenBenchCorruptedBookException('Local book %s not found in --local-books' % (fname))
+    path  = os.path.join(config.local_books or '', fname)
+    if not config.local_books or not LOCAL_NAME.match(fname) or not os.path.isfile(path):
+        # Without a --local-books copy, take the book from a served engine bundle
+        path = next((p for engine in config.bundles if (p := bundle_fetch(config, engine, fname))), None)
 
-    shutil.copyfile(os.path.join(config.local_books, fname), os.path.join('Books', book['name']))
+    if not path:
+        raise utils.OpenBenchCorruptedBookException('Local book %s not found in --local-books or a bundle' % (fname))
+
+    shutil.copyfile(path, os.path.join('Books', book['name']))
 
 def locate_utility(util, force_exit=True, report_error=True):
 
@@ -1169,8 +1277,13 @@ def server_configure_worker(config):
 
     config.scan_for_compilers(data)      # Public engine build tools
     config.scan_for_private_tokens(data) # Private engine access tokens
-    config.scan_for_local_engines(data)  # Prebuilt engines found on this machine
+    config.scan_for_local_engines(data)  # Prebuilt engines found on this machine, or served as bundles
     config.scan_for_cpu_flags(data)      # For executing binaries
+
+    # Nothing to play: no compiler for public engines, and no local or bundled USI engine
+    if not config.cxx_comp and not config.local_engines:
+        print ('[Error] No C++ Compiler (g++ or clang++), and no local or bundled engine to play')
+        sys.exit()
     config.determine_isa()               # Stockfish-style ISA of this machine
     config.determine_uarch()             # Micro-architecture of this machine, e.g. zen4
     config.determine_huge_pages()        # Transparent Huge Pages mode of this machine
@@ -1264,6 +1377,7 @@ def complete_workload(config):
 
     # Download the opening book, throws an exception on corruption
     prepare_local_book(config)
+    prepare_bundle_nets(config)
     utils.download_opening_book(
         config.workload['test']['book']['sha'   ],
         config.workload['test']['book']['source'],
@@ -1433,7 +1547,7 @@ def run_usi_benchmark(config, branch, binary, expected):
 
     # USI has no "bench" command: usi_runner.py searches fixed positions to a fixed depth, on all threads at once
     cmd  = [sys.executable, 'usi_runner.py', 'bench', '--cmd', binary, '--threads', str(config.threads),
-            '--options', config.workload['test'][branch]['options']]
+            '--options', bundle_options(config, branch)]
     out  = subprocess.run(cmd, stdout=PIPE, stderr=STDOUT, timeout=1800).stdout.decode('utf-8', 'replace')
     runs = re.findall(r'^(\S+) nodes (\S+) nps', out, re.MULTILINE)
 
