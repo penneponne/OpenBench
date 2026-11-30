@@ -959,11 +959,32 @@ def bundle_fetch(config, engine, fname):
 
     print ('Fetching %s/%s' % (base, fname))
     dest, digest = os.path.join(config.local_dirs[engine], fname), hashlib.sha256()
-    with requests.get(base + '/' + fname, stream=True, timeout=TIMEOUT_HTTP) as response:
-        response.raise_for_status()
-        with open(dest + '.part', 'wb') as fout:
-            for chunk in response.iter_content(1 << 20):
-                fout.write(chunk); digest.update(chunk)
+    part, stalls = dest + '.part', 0
+
+    # Large files over slow links: a dropped stream resumes from the .part file (HTTP Range),
+    # and only five failures in a row without new bytes give up
+    while True:
+        have = os.path.getsize(part) if os.path.exists(part) else 0
+        try:
+            headers = { 'Range' : 'bytes=%d-' % (have) } if have else {}
+            with requests.get(base + '/' + fname, stream=True, timeout=TIMEOUT_HTTP, headers=headers) as response:
+                if have and response.status_code == 416: break # .part already holds the whole file
+                response.raise_for_status()
+                with open(part, 'ab' if response.status_code == 206 else 'wb') as fout:
+                    for chunk in response.iter_content(1 << 20):
+                        fout.write(chunk)
+            break
+
+        except requests.exceptions.RequestException as error:
+            grew   = os.path.exists(part) and os.path.getsize(part) > have
+            stalls = 0 if grew else stalls + 1
+            if stalls >= 5: raise
+            print ('[Note] %s interrupted at %d MB (%s), resuming' % (fname, os.path.getsize(part) >> 20 if os.path.exists(part) else 0, type(error).__name__))
+            time.sleep(5 * (stalls + 1))
+
+    with open(part, 'rb') as fin:
+        while chunk := fin.read(1 << 20):
+            digest.update(chunk)
 
     if digest.hexdigest() != sums[fname]:
         os.remove(dest + '.part')
