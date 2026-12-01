@@ -38,6 +38,7 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib3
 import uuid
 import zipfile
 
@@ -68,6 +69,7 @@ TIMEOUT_HTTP     = 30 # Timeout in seconds for HTTP requests
 TIMEOUT_ERROR    = 60 # Timeout in seconds when any errors are thrown
 TIMEOUT_WORKLOAD = 60 # Timeout in seconds between workload requests
 REPORT_INTERVAL  = 30 # Seconds between reports to the Server
+FINAL_REPORT_WAITS = [0, 15, 30, 60, 120, 240, 480, 900] # Seconds before each try of a workload's last report
 
 IS_WINDOWS = platform.system() == 'Windows' # Don't touch this
 IS_LINUX   = platform.system() != 'Windows' # Don't touch this
@@ -312,6 +314,24 @@ class Configuration:
                 self.huge_pages = match.group(1) if match else 'UNKNOWN'
         except OSError:
             self.huge_pages = 'UNKNOWN'
+
+def request_never_sent(error):
+
+    # True only when a requests error shows the request never reached the server: no DNS
+    # answer, no TCP connection, or a TLS handshake that failed on the certificate. Anything
+    # later (read timeout, reset, a non-JSON reply) may follow a request the server counted.
+
+    if isinstance(error, requests.exceptions.ConnectTimeout):
+        return True
+
+    if isinstance(error, requests.exceptions.SSLError):
+        return 'CERTIFICATE_VERIFY_FAILED' in str(error)
+
+    if isinstance(error, requests.exceptions.ConnectionError) and error.args:
+        reason = getattr(error.args[0], 'reason', None)
+        return isinstance(reason, urllib3.exceptions.NewConnectionError)
+
+    return False
 
 class ServerReporter:
 
@@ -768,6 +788,7 @@ class ResultsReporter(object):
 
         self.last_report = 0
         self.pending     = []
+        self.unsent      = False
 
         # Don't report until finished, for BULK SPSA tests
         self.bulk = self.config.workload['test']['type'] == 'SPSA'
@@ -789,8 +810,9 @@ class ResultsReporter(object):
             if self.send_results(report_interval=REPORT_INTERVAL):
                 return
 
-            # Kill everything if openbench.exit is created
-            if os.path.isfile('openbench.exit'):
+            # Kill everything if openbench.exit is created. A bulk workload holds every game until
+            # its last report, so it plays out instead; the main loop exits at the workload boundary.
+            if os.path.isfile('openbench.exit') and not self.bulk:
                 return self.abort_flag.set()
 
         # Exhaust the Results Queue completely since Tasks are done
@@ -801,8 +823,18 @@ class ResultsReporter(object):
             else:
                 break
 
-        # Send any remaining results immediately
-        self.send_results(report_interval=0, final_report=True)
+        # Send any remaining results immediately. A bulk (SPSA) workload sends all of its games in
+        # this one report, so a failed try loses the whole workload. Try again while the failure
+        # shows the request never reached the server (DNS, TCP connect, TLS handshake); never after
+        # a failure that may follow a counted request (read timeout, dropped reply), to avoid counting twice.
+        for wait in FINAL_REPORT_WAITS:
+            time.sleep(wait)
+            self.unsent = False
+            if self.send_results(report_interval=0, final_report=True) is not None:
+                break
+            if not self.pending or not self.unsent:
+                break
+            print ('[Note] Final report never reached the server, trying again...')
 
     def send_results(self, report_interval, final_report=False):
 
@@ -832,10 +864,11 @@ class ResultsReporter(object):
         except (BadVersionException, utils.OpenBenchFatalWorkerException):
             raise
 
-        except Exception:
+        except Exception as error:
             traceback.print_exc()
             print ('[Note] Failed to upload results to server...')
             self.last_report = time.time()
+            self.unsent = request_never_sent(error)
 
     def send_errors(self, timestamp, runner_cnt):
 
