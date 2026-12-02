@@ -1102,9 +1102,12 @@ def cleanup_client():
         if file_age(os.path.join('PGNs', file)) > SECONDS_PER_DAY:
             os.remove(os.path.join('PGNs', file))
 
+    # Engine bundles are directories (Engines/bundle-<engine>), kept and sha256-checked by bundle_fetch().
+    # os.remove() on a directory raises, which would fail every workload request once the bundle is a day old.
     for file in os.listdir('Engines'):
-        if file_age(os.path.join('Engines', file)) > SECONDS_PER_DAY:
-            os.remove(os.path.join('Engines', file))
+        path = os.path.join('Engines', file)
+        if os.path.isfile(path) and file_age(path) > SECONDS_PER_DAY:
+            os.remove(path)
 
     for file in os.listdir('Networks'):
         if file_age(os.path.join('Networks', file)) > SECONDS_PER_WEEK:
