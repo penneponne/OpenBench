@@ -597,9 +597,11 @@ class MatchRunner:
             return ''
         book_suffix = book_name.split('.')[-1]
 
-        # Start position is determined partially by runner index
-        pairs = config.workload['distribution']['rounds-per-runner'] // 2
-        start = config.workload['test']['book_index'] + runner_idx * pairs
+        # Start position is determined partially by runner index. A runner plays rounds-per-runner rounds of 2 games, one opening
+        # each, while the server moves book_index by rounds-per-runner // 2 per runner: the offset from 1 is doubled so that
+        # back-to-back workloads do not replay half of each other's openings
+        rounds = config.workload['distribution']['rounds-per-runner']
+        start  = 1 + 2 * (config.workload['test']['book_index'] - 1) + runner_idx * rounds
 
         return '-openings file=Books/%s format=%s order=random start=%d -srand %d' % (
             book_name, book_suffix, start, config.workload['test']['book_seed'])
@@ -1226,10 +1228,12 @@ def determine_scale_factor(config, dev_name, base_name):
         factor = config.workload['test']['scale_nps'] / dev_nps
         print ('\nScale Factor (Using Dev): %.4f' % (factor))
 
-    # Scaling is only done relative to the Base Engine
+    # Scaling is only done relative to the Base Engine. When Dev and Base are one binary run with one option set, both
+    # benchmarks measure that one speed, and their geometric mean halves the variance a single noisy benchmark adds to the clock
     elif config.workload['test']['scale_method'] == 'BASE':
-        factor = config.workload['test']['scale_nps'] / base_nps
-        print ('\nScale Factor (Using Base): %.4f' % (factor))
+        same   = dev_name == base_name and bundle_options(config, 'dev') == bundle_options(config, 'base')
+        factor = config.workload['test']['scale_nps'] / ((dev_nps * base_nps) ** 0.5 if same else base_nps)
+        print ('\nScale Factor (Using Base): %.4f%s' % (factor, ' (Dev = Base binary: mean of both benchmarks)' if same else ''))
 
     # Scaling is done using an average of both Engines
     else:
