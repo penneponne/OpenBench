@@ -3,15 +3,20 @@
 ## Help test Cyfamate (this fork's server)
 
 This fork runs an OpenBench server at https://penneponne.pythonanywhere.com that tests the shogi engine Cyfamate.
-Any Windows PC can work for it, with no account and nothing else to set up:
+Any Windows or Linux x86-64 PC with a recent AVX-512 CPU can work for it, with no account and nothing else to set up.
+The engine build needs AVX-512 with VNNI, VBMI and VBMI2: AMD Zen 4 or Zen 5 (Ryzen 7000 / 9000, EPYC 9004 / 9005) or
+Intel Ice Lake, Tiger Lake, Rocket Lake, Sapphire Rapids or a newer Xeon. Intel Core 12th gen and later desktop chips have
+no AVX-512; on such a CPU the client connects but gets no work.
 
 1. Install Python 3.10 or newer, then run `pip install requests psutil py-cpuinfo cshogi`
+   (on Linux, in a venv: `python3 -m venv venv && . venv/bin/activate` first)
 2. Save [Client/client.py](https://raw.githubusercontent.com/penneponne/OpenBench/master/Client/client.py) into an empty folder
 3. In that folder, run `python client.py -S https://penneponne.pythonanywhere.com -T 4`
 
 `-T` is the number of CPU threads to give (at least 2). Each thread plays one game at a time and needs about 1.5 GB of RAM.
 On its first run the client downloads the rest of itself from this repository and the engine files (about 420 MB) from the
 [cyf-bundle](https://github.com/penneponne/OpenBench/releases/tag/cyf-bundle) release, checking each against its SHA256SUMS.
+If the engine fails its benchmark on your machine, the client skips that test and the server logs the error.
 Stop it with Ctrl+C. Engine owners publish new builds with `Scripts/make_bundle.py`.
 
 OpenBench is an open-source Chess Engine Testing Framework for UCI engines. OpenBench provides a lightweight interface and client to facilitate running fixed-game tests as well as SPRT tests to benchmark changes to engines for performance and stability. OpenBench supports [Fischer Random Chess](https://en.wikipedia.org/wiki/Chess960).
