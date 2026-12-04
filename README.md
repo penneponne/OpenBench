@@ -9,7 +9,8 @@ Intel Ice Lake, Tiger Lake, Rocket Lake, Sapphire Rapids or a newer Xeon. Intel 
 no AVX-512; on such a CPU the client connects but gets no work.
 
 1. Install Python 3.10 or newer, then run `pip install requests psutil py-cpuinfo cshogi`
-   (on Linux, in a venv: `python3 -m venv venv && . venv/bin/activate` first)
+   (on Linux, in a venv: `python3 -m venv venv && . venv/bin/activate` first; on Debian or Ubuntu, `sudo apt install python3-venv`
+   if the venv cannot be made)
 2. Save [Client/client.py](https://raw.githubusercontent.com/penneponne/OpenBench/master/Client/client.py) into an empty folder
 3. In that folder, run `python client.py -S https://penneponne.pythonanywhere.com -T 4`
 
