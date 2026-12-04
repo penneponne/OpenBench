@@ -77,6 +77,7 @@ IS_LINUX   = platform.system() != 'Windows' # Don't touch this
 # Match runner processes of the current workload. Their process trees are killed when it ends,
 # so engines are never killed by executable name (local binaries may be in use elsewhere)
 RUNNERS = []
+RUNNERS_LOCK = threading.Lock()
 
 # Names of local binaries: no path separators, no leading dot
 LOCAL_NAME = re.compile(r'^[A-Za-z0-9_+-][A-Za-z0-9_.+-]{0,63}$')
@@ -542,11 +543,15 @@ class MatchRunner:
         return '-recover -variant %s -testEnv' % variant
 
     @staticmethod
-    def concurrency_settings(config):
+    def concurrency_settings(config, pair=None):
 
         is_datagen      = config.workload['test']['type'] == 'DATAGEN'
         no_reverse      = is_datagen and not config.workload['test']['play_reverses']
         games_per_round = 1 if no_reverse else 2
+
+        # A pooled task plays one game pair (see complete_workload)
+        if pair is not None:
+            return '-concurrency 1 -rounds 1 -games %d' % (games_per_round)
 
         return '-concurrency %d -rounds %d -games %d' % (
             config.workload['distribution']['concurrency-per'],
@@ -578,7 +583,7 @@ class MatchRunner:
         return '%s %s %s' % (win_flags, draw_flags, syzygy_flags)
 
     @staticmethod
-    def book_settings(config, runner_idx):
+    def book_settings(config, runner_idx, pair=None):
 
         # DATAGEN creates their own book
         if config.workload['test']['type'] == 'DATAGEN':
@@ -602,6 +607,9 @@ class MatchRunner:
         # back-to-back workloads do not replay half of each other's openings
         rounds = config.workload['distribution']['rounds-per-runner']
         start  = 1 + 2 * (config.workload['test']['book_index'] - 1) + runner_idx * rounds
+
+        # A pooled task plays pair k of its runner copy: the opening that copy would have used for its k-th pair
+        start += pair or 0
 
         return '-openings file=Books/%s format=%s order=random start=%d -srand %d' % (
             book_name, book_suffix, start, config.workload['test']['book_seed'])
@@ -644,10 +652,10 @@ class MatchRunner:
         return '-engine dir=Engines/ cmd=./%s proto=%s %s%s name=%s-%s' % (command, proto, control, options, engine, branch)
 
     @staticmethod
-    def pgnout_settings(config, timestamp, runner_idx):
+    def pgnout_settings(config, timestamp, runner_idx, pair=None):
         match_line = '^info string pgncomment .*'
         return '-pgnout file=%s seldepth=true nodes=true match_line=%s' % (
-            MatchRunner.pgn_name(config, timestamp, runner_idx), shlex.quote(match_line))
+            MatchRunner.pgn_name(config, timestamp, runner_idx, pair), shlex.quote(match_line))
 
     @staticmethod
     def update_results(results, line):
@@ -702,9 +710,11 @@ class MatchRunner:
     @staticmethod
     def kill_everything(config, dev_process, base_process):
 
-        # The runners' process trees hold every engine this workload started
-        while RUNNERS:
-            kill_process_tree(RUNNERS.pop())
+        # The runners' process trees hold every engine this workload started. Under the lock, so a pooled
+        # task cannot launch a runner after this sweep (abort_flag is set before every call that aborts)
+        with RUNNERS_LOCK:
+            while RUNNERS:
+                kill_process_tree(RUNNERS.pop())
 
         # Never kill local binaries by name: the same executable may be running elsewhere on this machine
         if config.workload['test']['dev'].get('local') or config.workload['test']['base'].get('local'):
@@ -720,12 +730,14 @@ class MatchRunner:
         utils.kill_process_by_name(base_process)
 
     @staticmethod
-    def pgn_name(config, timestamp, runner_idx):
+    def pgn_name(config, timestamp, runner_idx, pair=None):
 
         test_id   = int(config.workload['test']['id'])
         result_id = int(config.workload['result']['id'])
 
-        # Format: <Test>-<Result>-<Time>-<Index>.pgn
+        # Format: <Test>-<Result>-<Time>-<Index>.pgn, or <Test>-<Result>-<Time>-<Index>-<Pair>.pgn for a pooled task
+        if pair is not None:
+            return 'PGNs/%d.%d.%d.%d.%d.pgn' % (test_id, result_id, timestamp, runner_idx, pair)
         return 'PGNs/%d.%d.%d.%d.pgn' % (test_id, result_id, timestamp, runner_idx)
 
 
@@ -872,12 +884,10 @@ class ResultsReporter(object):
             self.last_report = time.time()
             self.unsent = request_never_sent(error)
 
-    def send_errors(self, timestamp, runner_cnt):
+    def send_errors(self, pgn_files):
 
-        for x in range(runner_cnt):
-
-            # Reuse logic that was given to match runner to decide the PGN name
-            fname = MatchRunner.pgn_name(self.config, timestamp, x)
+        # The PGN names given to the match runners (MatchRunner.pgn_name)
+        for fname in pgn_files:
 
             # For any game with weird Termination, report it
             for header, moves in PGNHelper.slice_pgn_file(fname):
@@ -1483,23 +1493,44 @@ def complete_workload(config):
     print ('%d concurrent games per copy' % (concurrency_per))
     print ('%d total rounds per match runner copy\n' % (rounds_per))
 
+    # USI games are pooled: one task per game pair, run on runner_cnt * concurrency_per slots, pair-major so every
+    # runner copy advances evenly. A slot that ends early takes the next pair of any copy, so the workload's tail is
+    # at most one pair long. A copy that holds all of its rounds left its slots idle until its slowest slot ended
+    # (x24 12-05: 19-25 of 96 cores busy at workload ends, 75 / 96 on average). Results, options (SPSA) and openings
+    # stay per copy (runner_idx). Engines start once per pair, about 1 s against a pair of a few minutes.
+    pooled = MatchRunner.is_usi(config) and config.workload['test']['type'] != 'DATAGEN'
+    if pooled:
+        jobs  = [(x, k) for k in range(rounds_per) for x in range(runner_cnt)]
+        slots = runner_cnt * concurrency_per
+        print ('Pooled: %d game pairs on %d slots\n' % (len(jobs), slots))
+    else:
+        jobs  = [(x, None) for x in range(runner_cnt)]
+        slots = runner_cnt
+
     # Launch and manage all of the match runner workers
-    with ThreadPoolExecutor(max_workers=runner_cnt) as executor:
+    with ThreadPoolExecutor(max_workers=slots) as executor:
 
         timestamp  = time.time()
         results    = multiprocessing.Queue()
         abort_flag = threading.Event()
 
         tasks = [] # Create each of the match runner workers
-        for x in range(runner_cnt):
-            cmd = build_runner_command(config, dev_name, base_name, scale_factor, timestamp, x)
-            tasks.append(executor.submit(run_and_parse_runner, config, cmd, x, results, abort_flag))
+        for x, k in jobs:
+            cmd = build_runner_command(config, dev_name, base_name, scale_factor, timestamp, x, k)
+            tasks.append(executor.submit(run_and_parse_runner, config, cmd, x, results, abort_flag, k))
+
+        pgn_files = [MatchRunner.pgn_name(config, timestamp, x, k) for x, k in jobs]
 
         # Process the Queue until we exit, finish, or are told to stop by the server
         try:
             rr = ResultsReporter(config, tasks, results, abort_flag)
             rr.process_until_finished()
-            rr.send_errors(timestamp, runner_cnt)
+
+            # After an abort, pooled tasks that never launched have no PGN
+            if abort_flag.is_set():
+                pgn_files = [f for f in pgn_files if os.path.isfile(f)]
+
+            rr.send_errors(pgn_files)
             MatchRunner.kill_everything(config, dev_name, base_name)
 
         # Kill everything during an Exception, but print it
@@ -1507,8 +1538,6 @@ def complete_workload(config):
             abort_flag.set()
             MatchRunner.kill_everything(config, dev_name, base_name)
             raise
-
-        pgn_files = [MatchRunner.pgn_name(config, timestamp, x) for x in range(runner_cnt)]
 
         # Submit NPS stats
         if config.workload['test']['type'] in ('SPRT', 'GAMES'):
@@ -1645,23 +1674,30 @@ def run_usi_benchmark(config, branch, binary, expected):
 
     return sum(speeds) // len(speeds), benches[0]
 
-def build_runner_command(config, dev_cmd, base_cmd, scale_factor, timestamp, runner_idx):
+def build_runner_command(config, dev_cmd, base_cmd, scale_factor, timestamp, runner_idx, pair=None):
 
     flags  = ' ' + MatchRunner.basic_settings(config)
-    flags += ' ' + MatchRunner.concurrency_settings(config)
+    flags += ' ' + MatchRunner.concurrency_settings(config, pair)
     flags += ' ' + MatchRunner.adjudication_settings(config)
     flags += ' ' + MatchRunner.engine_settings(config, dev_cmd, 'dev', scale_factor, runner_idx)
     flags += ' ' + MatchRunner.engine_settings(config, base_cmd, 'base', scale_factor, runner_idx)
-    flags += ' ' + MatchRunner.book_settings(config, runner_idx)
-    flags += ' ' + MatchRunner.pgnout_settings(config, timestamp, runner_idx)
+    flags += ' ' + MatchRunner.book_settings(config, runner_idx, pair)
+    flags += ' ' + MatchRunner.pgnout_settings(config, timestamp, runner_idx, pair)
 
     return MatchRunner.executable(config) + flags
 
-def run_and_parse_runner(config, command, runner_idx, results_queue, abort_flag):
+def run_and_parse_runner(config, command, runner_idx, results_queue, abort_flag, pair=None):
 
-    print('\n[#%d] Launching match runner...\n%s\n' % (runner_idx, command))
-    runner = Popen(shlex.split(command), stdout=PIPE)
-    RUNNERS.append(runner)
+    # A pooled task (pair = k) prints its command for its copy's first pair only
+    if not pair:
+        print('\n[#%d] Launching match runner...\n%s\n' % (runner_idx, command))
+
+    # A queued pooled task launches nothing once the workload aborted (see kill_everything)
+    with RUNNERS_LOCK:
+        if abort_flag.is_set():
+            return
+        runner = Popen(shlex.split(command), stdout=PIPE)
+        RUNNERS.append(runner)
 
     results = {
 

@@ -129,6 +129,23 @@ class Engine:
         self.until('readyok', READY_S if self.loaded else READY_FIRST_S)
         self.loaded = True
 
+    @staticmethod
+    def warm(engines):
+        ## Start the engines and load their evaluation files at the same time: the first isready loads the
+        ## file (4.3 s for a 675 MB net on oldPC), and new_game would wait for each engine in turn. The worker
+        ## starts a runner per game pair, so this is paid once per pair. On a failure every engine is stopped,
+        ## and new_game restarts it and records the result as before.
+        try:
+            for e in engines:
+                e.start()
+                e.send('isready')
+            for e in engines:
+                e.until('readyok', READY_FIRST_S)
+                e.loaded = True
+        except EngineError:
+            for e in engines:
+                e.quit()
+
     def quit(self):
         if self.proc is None:
             return
@@ -487,12 +504,16 @@ def run_match(cfg):
             procs.extend(engines)
         adjudicator = Adjudicator(*adj)
         try:
+            warmed = False
             while True:
                 with lock:
                     k = nextp[0]
                     nextp[0] += 1
                 if k >= pairs:
                     return
+                if not warmed:
+                    Engine.warm(engines)
+                    warmed = True
                 start_sfen = opening_sfen(book[order[(start + k) % len(book)]])
                 for g in (0, 1):
                     game_no = 2 * k + g + 1
