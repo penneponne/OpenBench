@@ -75,6 +75,10 @@ FINAL_REPORT_WAITS = [0, 15, 30, 60, 120, 240, 480, 900] # Seconds before each t
 NOISY_LIMIT = 0.15 # A pooled pair whose nps is off the workload's median pair by more than this (natural log) is dropped
 NOISY_MIN   = 3    # Pairs with an nps needed before any pair is dropped
 
+# A bundle's main binaries are built for this AVX-512 set (Zen 4 / Ice Lake on). A CPU lacking any of it plays
+# the bundle's <name>-avx2 build instead, when the bundle lists one, and otherwise skips the engine
+BUNDLE_AVX512 = ['AVX512BW', 'AVX512VL', 'AVX512VNNI', 'AVX512VBMI', 'AVX512VBMI2', 'AVX512IFMA']
+
 IS_WINDOWS = platform.system() == 'Windows' # Don't touch this
 IS_LINUX   = platform.system() != 'Windows' # Don't touch this
 
@@ -99,6 +103,7 @@ class Configuration:
         self.compilers      = {}
         self.git_tokens     = {}
         self.cpu_flags      = []
+        self.cpu_flags_all  = []
         self.cpu_name       = ''
         self.isa_name       = ''
         self.uarch_name     = ''
@@ -289,6 +294,7 @@ class Configuration:
         requested = set(sum([info['cpuflags'] for engine, info in data.items()], []))
         for flag in [x for x in requested if x not in desired]: desired.append(flag)
         self.cpu_flags = [x for x in desired if x in actual]
+        self.cpu_flags_all = actual
 
         # Report the results of our search, including any "missing flags
         print ('Found   |', ' '.join(self.cpu_flags))
@@ -974,6 +980,11 @@ def locate_local_engine(config, engine, name):
     # <dir>/<name>.exe, <dir>/<name>, or <dir>/<name>/ holding exactly one executable
     if engine not in config.local_dirs or not LOCAL_NAME.match(name):
         return None
+
+    # Bundle engines on a CPU without the AVX-512 set: the <name>-avx2 build, or nothing
+    if engine in config.bundles and not all(flag in config.cpu_flags_all for flag in BUNDLE_AVX512):
+        print ('No AVX-512 set (%s): playing the bundle build %s-avx2' % (' '.join(BUNDLE_AVX512), name))
+        name += '-avx2'
 
     path = os.path.join(config.local_dirs[engine], name)
     for candidate in (path + '.exe', path):

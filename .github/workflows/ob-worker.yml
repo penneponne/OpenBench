@@ -1,0 +1,61 @@
+name: ob-worker
+# OpenBench guest worker (this fork's client, guest path: no login) on GitHub-hosted runners, for the PA server.
+# Each runner plays for MINUTES, then asks the client to stop at its workload end (openbench.exit) and waits for it,
+# so a bulk SPSA workload is reported, not lost. A CPU without AVX-512 plays the bundle's <exe>-avx2 build.
+on:
+  workflow_dispatch:
+    inputs:
+      runners:
+        description: parallel runners
+        default: '1'
+      minutes:
+        description: minutes before the stop request (the runner then ends at its workload end; job cap 355 min)
+        default: '20'
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      ids: ${{ steps.p.outputs.ids }}
+    steps:
+      - id: p
+        env:
+          N: ${{ inputs.runners }}
+        run: echo "ids=$(python3 -c 'import os; print(list(range(max(1, min(20, int(os.environ["N"]))))))')" >> "$GITHUB_OUTPUT"
+  worker:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    strategy:
+      fail-fast: false
+      matrix:
+        id: ${{ fromJSON(needs.plan.outputs.ids) }}
+    env:
+      MINUTES: ${{ inputs.minutes }}
+      NAME: gha-${{ github.run_id }}-${{ matrix.id }}
+    steps:
+      - name: setup
+        run: |
+          set -e
+          lscpu | grep -E 'Model name|^CPU\(s\)' ; grep -o 'avx512[a-z_0-9]*' /proc/cpuinfo | sort -u | tr '\n' ' '; echo
+          free -g | head -2
+          sudo mount -o remount,huge=advise /dev/shm
+          python3 -m venv ~/ob/venv
+          ~/ob/venv/bin/pip install -q --timeout 120 --retries 10 requests 'psutil>=5.9.5' 'py-cpuinfo>=9.0.0' 'zstandard>=0.23.0' cshogi
+          mkdir -p ~/ob/w
+          curl -fsSL --retry 5 -o ~/ob/w/client.py https://raw.githubusercontent.com/${{ github.repository }}/master/Client/client.py
+      - name: play
+        timeout-minutes: 352
+        run: |
+          cd ~/ob/w
+          ../venv/bin/python -u client.py -S https://penneponne.pythonanywhere.com -T "$(nproc)" -I "$NAME" --clean > ../client.log 2>&1 &
+          P=$!
+          end=$(( $(date +%s) + 60 * MINUTES ))
+          while kill -0 $P 2>/dev/null && [ "$(date +%s)" -lt "$end" ]; do sleep 30; done
+          touch openbench.exit
+          echo "stop requested $(date -u +%H:%M)"
+          wait $P || true
+      - name: log
+        if: always()
+        run: |
+          grep -aE 'avx2|Found|Workload \[|Dropped|Pooled|Exited|rror' ~/ob/client.log | cut -c1-200 | tail -60 || true
+          tail -n 40 ~/ob/client.log | cut -c1-200 || true
