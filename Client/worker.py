@@ -23,6 +23,7 @@ import cpuinfo
 import hashlib
 import importlib
 import json
+import math
 import multiprocessing
 import os
 import platform
@@ -32,6 +33,7 @@ import re
 import requests
 import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -70,6 +72,8 @@ TIMEOUT_ERROR    = 60 # Timeout in seconds when any errors are thrown
 TIMEOUT_WORKLOAD = 60 # Timeout in seconds between workload requests
 REPORT_INTERVAL  = 30 # Seconds between reports to the Server
 FINAL_REPORT_WAITS = [0, 15, 30, 60, 120, 240, 480, 900] # Seconds before each try of a workload's last report
+NOISY_LIMIT = 0.15 # A pooled pair whose nps is off the workload's median pair by more than this (natural log) is dropped
+NOISY_MIN   = 3    # Pairs with an nps needed before any pair is dropped
 
 IS_WINDOWS = platform.system() == 'Windows' # Don't touch this
 IS_LINUX   = platform.system() != 'Windows' # Don't touch this
@@ -803,6 +807,8 @@ class ResultsReporter(object):
         self.last_report = 0
         self.pending     = []
         self.unsent      = False
+        self.nps         = [] # nps of every pooled pair this workload, for drop_noisy()
+        self.noisy       = 0
 
         # Don't report until finished, for BULK SPSA tests
         self.bulk = self.config.workload['test']['type'] == 'SPSA'
@@ -818,7 +824,7 @@ class ResultsReporter(object):
 
             result = get_next_result()
             if result:
-                self.pending.append(result)
+                self.take(result)
 
             # Send results, or a heartbeat, every REPORT_INTERVAL seconds until done
             if self.send_results(report_interval=REPORT_INTERVAL):
@@ -833,7 +839,7 @@ class ResultsReporter(object):
         while True:
             result = get_next_result()
             if result:
-                self.pending.append(result)
+                self.take(result)
             else:
                 break
 
@@ -850,6 +856,31 @@ class ResultsReporter(object):
                 break
             print ('[Note] Final report never reached the server, trying again...')
 
+    def take(self, result):
+        self.pending.append(result)
+        if result.get('nps'):
+            self.nps.append(result['nps'])
+
+    def drop_noisy(self):
+
+        # A pair whose nps is off the workload's median pair by more than NOISY_LIMIT played at another
+        # effective time control: the last pairs of a workload run faster once the other slots are idle
+        # (house PC: last game +30..74% nps), and other load on the machine slows or speeds a pair.
+        # The median is over the pairs seen so far: all of them for a bulk workload, which sends once.
+        if len(self.nps) < NOISY_MIN:
+            return
+
+        ref  = statistics.median(self.nps)
+        keep = [r for r in self.pending if not r.get('nps') or abs(math.log(r['nps'] / ref)) <= NOISY_LIMIT]
+
+        if len(keep) < len(self.pending):
+            off = ['%+.0f%%' % (100 * (r['nps'] / ref - 1)) for r in self.pending if r not in keep]
+            print ('[Note] Dropped %d noisy pairs of %d (nps %s off the median pair %d)' % (
+                len(off), len(self.pending), ' '.join(off), ref))
+
+        self.noisy  += len(self.pending) - len(keep)
+        self.pending = keep
+
     def send_results(self, report_interval, final_report=False):
 
         # Do not send more often than report_interval dictates
@@ -857,6 +888,10 @@ class ResultsReporter(object):
             return False
 
         try:
+
+            # Drop noisy pairs right before they would be counted
+            if self.pending and (final_report or not self.bulk):
+                self.drop_noisy()
 
             # Heartbeat when no results, or still awaiting bulk results
             if not self.pending or (self.bulk and not final_report):
@@ -1517,7 +1552,8 @@ def complete_workload(config):
         tasks = [] # Create each of the match runner workers
         for x, k in jobs:
             cmd = build_runner_command(config, dev_name, base_name, scale_factor, timestamp, x, k)
-            tasks.append(executor.submit(run_and_parse_runner, config, cmd, x, results, abort_flag, k))
+            pgn = MatchRunner.pgn_name(config, timestamp, x, k) if pooled else None
+            tasks.append(executor.submit(run_and_parse_runner, config, cmd, x, results, abort_flag, k, pgn))
 
         pgn_files = [MatchRunner.pgn_name(config, timestamp, x, k) for x, k in jobs]
 
@@ -1686,7 +1722,23 @@ def build_runner_command(config, dev_cmd, base_cmd, scale_factor, timestamp, run
 
     return MatchRunner.executable(config) + flags
 
-def run_and_parse_runner(config, command, runner_idx, results_queue, abort_flag, pair=None):
+def pair_nps(config, pgn):
+
+    # Nodes per second over every timed move of a pooled pair's PGN. None under a node or depth
+    # limit (no clock, so machine speed does not change those games) or without a timed move
+    if re.search(r'(N|D)=\d+', config.workload['test']['dev']['time_control'].upper()):
+        return None
+
+    try:
+        with open(pgn, encoding='utf-8', errors='replace') as fin:
+            moves = re.findall(r'([\d.]+)s,\s*n=(\d+)', fin.read())
+    except (OSError, TypeError):
+        return None
+
+    secs = sum(float(t) for t, n in moves)
+    return sum(int(n) for t, n in moves) / secs if secs > 0 else None
+
+def run_and_parse_runner(config, command, runner_idx, results_queue, abort_flag, pair=None, pgn=None):
 
     # A pooled task (pair = k) prints its command for its copy's first pair only
     if not pair:
@@ -1726,8 +1778,8 @@ def run_and_parse_runner(config, command, runner_idx, results_queue, abort_flag,
         if 'Finished game' in line:
             MatchRunner.update_results(results, line)
 
-        # Add to the results queue every time we have a game-pair finished
-        if any(results['pentanomial']):
+        # Add to the results queue every time we have a game-pair finished (a pooled task: at its end)
+        if any(results['pentanomial']) and pair is None:
 
             # Place the results into the Queue, and be sure to copy the lists
             results_queue.put({
@@ -1745,6 +1797,20 @@ def run_and_parse_runner(config, command, runner_idx, results_queue, abort_flag,
             results['crashes'    ] = 0
             results['timelosses' ] = 0
             results['illegals'   ] = 0
+
+    # A pooled task plays one pair: queue it once the runner exited and its PGN is complete,
+    # with the pair's nps for ResultsReporter.drop_noisy()
+    if pair is not None and any(results['pentanomial']) and not abort_flag.is_set():
+        runner.wait()
+        results_queue.put({
+            'trinomial'     : list(results['trinomial']),
+            'pentanomial'   : list(results['pentanomial']),
+            'crashes'       : results['crashes'],
+            'timelosses'    : results['timelosses'],
+            'illegals'      : results['illegals'],
+            'runner_idx'    : runner_idx,
+            'nps'           : pair_nps(config, pgn),
+        })
 
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 #                                                                           #
