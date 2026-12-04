@@ -1596,7 +1596,14 @@ def safe_run_benchmarks(config, branch, engine):
             speed, nodes = bench.run_benchmark(binary, config.threads, 1, expected)
 
     except utils.OpenBenchBadBenchException as error:
-        ServerReporter.report_bad_bench(config, error.message)
+        # Local / bundle engines are fixed binaries (a bundle exe is pinned by SHA256SUMS), so a failed bench
+        # here points at this machine (CPU, OS, memory), not the test: skip the test on this machine and log
+        # it, rather than clientBenchError, which ends the test for every worker
+        if config.workload['test'][branch].get('local'):
+            config.blacklist.append(config.workload['test']['id'])
+            ServerReporter.report_engine_error(config, 'Bench failed, test skipped on this machine: ' + error.message)
+        else:
+            ServerReporter.report_bad_bench(config, error.message)
         raise
 
     print('Bench for %s is %d' % (name, nodes))
