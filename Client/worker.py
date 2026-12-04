@@ -78,6 +78,7 @@ NOISY_MIN   = 3    # Pairs with an nps needed before any pair is dropped
 # A bundle's main binaries are built for this AVX-512 set (Zen 4 / Ice Lake on). A CPU lacking any of it plays
 # the bundle's <name>-avx2 build instead, when the bundle lists one, and otherwise skips the engine
 BUNDLE_AVX512 = ['AVX512BW', 'AVX512VL', 'AVX512VNNI', 'AVX512VBMI', 'AVX512VBMI2', 'AVX512IFMA']
+IS_ARM64      = platform.machine().lower() in ('aarch64', 'arm64')
 
 IS_WINDOWS = platform.system() == 'Windows' # Don't touch this
 IS_LINUX   = platform.system() != 'Windows' # Don't touch this
@@ -981,8 +982,13 @@ def locate_local_engine(config, engine, name):
     if engine not in config.local_dirs or not LOCAL_NAME.match(name):
         return None
 
-    # Bundle engines on a CPU without the AVX-512 set: the <name>-avx2 build, or nothing
-    if engine in config.bundles and not all(flag in config.cpu_flags_all for flag in BUNDLE_AVX512):
+    # Bundle engines on an ARM CPU play the bundle's <name>-arm64 build; on an x86 CPU without the AVX-512 set,
+    # the <name>-avx2 build. Either is fetched like the main build, and a bundle without it skips the engine
+    if engine in config.bundles and IS_ARM64:
+        print ('ARM64 CPU: playing the bundle build %s-arm64' % name)
+        name += '-arm64'
+
+    elif engine in config.bundles and not all(flag in config.cpu_flags_all for flag in BUNDLE_AVX512):
         print ('No AVX-512 set (%s): playing the bundle build %s-avx2' % (' '.join(BUNDLE_AVX512), name))
         name += '-avx2'
 
