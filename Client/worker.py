@@ -1256,7 +1256,15 @@ def server_configure_fastchess(config):
         config.fastchess_ver = None
         return
 
-    server_configure_match_runner(config, 'fastchess', build_fastchess_in_dir)
+    # USI engines do not need it either: a failed fetch or build leaves the worker playing them,
+    # rather than retrying forever before the first workload
+    try:
+        server_configure_match_runner(config, 'fastchess', build_fastchess_in_dir)
+    except BadVersionException:
+        raise
+    except Exception as error:
+        print ('[Note] fastchess unavailable (%r): only USI engines can be played' % error)
+        config.fastchess_ver = None
 
 def server_configure_match_runner(config, name, build_func):
 
@@ -1281,7 +1289,8 @@ def server_configure_match_runner(config, name, build_func):
     # Download a .zip archive of the git-ref from the specified repo
     repo_url, repo_ref = data['%s_repo_url' % name], data['%s_repo_ref' % name]
     print ('> Downloading %s from %s' % (repo_ref, repo_url))
-    response = requests.get(url_join(repo_url, 'archive', '%s.zip' % repo_ref))
+    response = requests.get(url_join(repo_url, 'archive', '%s.zip' % repo_ref), timeout=TIMEOUT_HTTP)
+    response.raise_for_status()
 
     with tempfile.TemporaryDirectory() as temp_dir:
 
@@ -1319,7 +1328,7 @@ def build_fastchess_in_dir(config, runner_dir):
     print ('> Using C++ compiler %s...' % config.cxx_comp)
 
     # Execute the build, using our C++ compiler, and record any output
-    make_cmd    = ['make', '-j', 'CXX=%s' % config.cxx_comp]
+    make_cmd    = ['make', '-j%d' % config.threads, 'CXX=%s' % config.cxx_comp] # -j bounded by the threads given to the client
     process     = subprocess.Popen(make_cmd, cwd=runner_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     comp_output = process.communicate()[0].decode('utf-8')
 
