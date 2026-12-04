@@ -854,9 +854,12 @@ def client_get_workload(request, machine):
 @verify_worker
 def client_bench_error(request, machine):
 
-    # Find and stop the test with the bad bench
-    test = Test.objects.get(id=int(request.POST['test_id']))
-    test.finished = True; test.save()
+    # Find and stop the test with the bad bench. A local engine is one prebuilt binary on every machine,
+    # so its failure is this machine's (CPU, OS, files) and the test goes on for the others
+    test  = Test.objects.get(id=int(request.POST['test_id']))
+    local = any(c.is_local() for c in EngineConfig.objects.filter(name__in=[test.dev_engine, test.base_engine]))
+    if not local:
+        test.finished = True; test.save()
 
     # Log the error into the Events table
     LogEvent.objects.create(
