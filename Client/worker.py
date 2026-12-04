@@ -1084,6 +1084,10 @@ def locate_utility(util, force_exit=True, report_error=True):
 
 def set_runner_permissions():
 
+    # No fastchess-ob when only USI engines are played (server_configure_fastchess)
+    if not os.path.isfile('fastchess-ob'):
+        return
+
     status = os.system('sudo -n chmod 777 fastchess-ob > /dev/null 2>&1')
 
     if status != 0:
