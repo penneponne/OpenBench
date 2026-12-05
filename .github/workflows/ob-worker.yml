@@ -1,7 +1,8 @@
 name: ob-worker
 # OpenBench guest worker (this fork's client, guest path: no login) on GitHub-hosted runners, for the PA server.
 # Each runner plays for MINUTES, then asks the client to stop at its workload end (openbench.exit) and waits for it,
-# so a bulk SPSA workload is reported, not lost. A CPU without AVX-512 plays the bundle's <exe>-avx2 build.
+# so a bulk SPSA workload is reported, not lost. A CPU without AVX-512 plays the bundle's <exe>-avx2 build,
+# an ARM runner (arch arm = ubuntu-24.04-arm) the <exe>-arm64 build.
 on:
   workflow_dispatch:
     inputs:
@@ -11,6 +12,9 @@ on:
       minutes:
         description: minutes before the stop request (the runner then ends at its workload end; job cap 355 min)
         default: '20'
+      arch:
+        description: x64 (ubuntu-latest) or arm (ubuntu-24.04-arm)
+        default: x64
 jobs:
   plan:
     runs-on: ubuntu-latest
@@ -23,7 +27,7 @@ jobs:
         run: echo "ids=$(python3 -c 'import os; print(list(range(max(1, min(20, int(os.environ["N"]))))))')" >> "$GITHUB_OUTPUT"
   worker:
     needs: plan
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.arch == 'arm' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 358
     strategy:
       fail-fast: false
@@ -57,5 +61,5 @@ jobs:
       - name: log
         if: always()
         run: |
-          grep -aE 'avx2|Found|Workload \[|Dropped|Pooled|Exited|rror' ~/ob/client.log | cut -c1-200 | tail -60 || true
+          grep -aE 'avx2|arm64|Found|Workload \[|Dropped|Pooled|Exited|rror' ~/ob/client.log | cut -c1-200 | tail -60 || true
           tail -n 40 ~/ob/client.log | cut -c1-200 || true
