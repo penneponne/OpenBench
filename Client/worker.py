@@ -1711,12 +1711,21 @@ def run_usi_benchmark(config, branch, binary, expected):
     # USI has no "bench" command: usi_runner.py searches fixed positions to a fixed depth, on all threads at once
     cmd  = [sys.executable, 'usi_runner.py', 'bench', '--cmd', binary, '--threads', str(config.threads),
             '--options', bundle_options(config, branch)]
-    out  = subprocess.run(cmd, stdout=PIPE, stderr=STDOUT, timeout=1800).stdout.decode('utf-8', 'replace')
-    runs = re.findall(r'^(\S+) nodes (\S+) nps', out, re.MULTILINE)
-
     engine = os.path.basename(binary)
-    if len(runs) != config.threads or any(not n.isdigit() or not s.isdigit() for n, s in runs):
-        raise utils.OpenBenchBadBenchException('[%s] Failed to Execute Benchmark' % (engine))
+
+    # A failed bench skips the test on this machine (safe_run_benchmarks). 12-05: a 192-core box passed the dev
+    # bench and failed the base bench of the same binary one workload after a clean one, so one failure is
+    # tried once more; the reasons of the failed copies are printed either way
+    for attempt in (1, 2):
+        out  = subprocess.run(cmd, stdout=PIPE, stderr=STDOUT, timeout=1800).stdout.decode('utf-8', 'replace')
+        runs = re.findall(r'^(\S+) nodes (\S+) nps', out, re.MULTILINE)
+        if len(runs) == config.threads and all(n.isdigit() and s.isdigit() for n, s in runs):
+            break
+        why = re.findall(r'^bench copy failed: .*$', out, re.MULTILINE)
+        print('[Note] %s bench: %d of %d copies done%s' % (engine, sum(n.isdigit() for n, s in runs), config.threads,
+              '; ' + '; '.join(sorted(set(why))[:5]) if why else '; ' + out.strip()[-300:]))
+        if attempt == 2:
+            raise utils.OpenBenchBadBenchException('[%s] Failed to Execute Benchmark' % (engine))
 
     benches, speeds = [int(n) for n, s in runs], [int(s) for n, s in runs]
     if len(set(benches)) != 1:

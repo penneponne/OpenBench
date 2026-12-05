@@ -587,7 +587,12 @@ def bench_one(cmd, cwd, options, depth, out):
             ms += (time.time() - t0) * 1000
             nodes += info.get('nodes', 0)
         out.append((nodes, int(nodes * 1000 / max(ms, 1))))
-    except EngineError:
+    except Exception as error:
+        # Any failure counts the copy as failed (an uncaught one would drop its line). The reason and the exit
+        # code go to stderr, which the worker shows on a failed bench: "Failed to Execute Benchmark" alone did
+        # not tell a crash from a stall
+        rc = e.proc.poll() if e.proc else None
+        print('bench copy failed: %s %s rc %s' % (type(error).__name__, error, rc), file=sys.stderr, flush=True)
         out.append((None, None))
     finally:
         e.quit()
