@@ -19,6 +19,7 @@
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 
 import argparse
+import copy
 import cpuinfo
 import hashlib
 import importlib
@@ -87,6 +88,20 @@ IS_LINUX   = platform.system() != 'Windows' # Don't touch this
 # so engines are never killed by executable name (local binaries may be in use elsewhere)
 RUNNERS = []
 RUNNERS_LOCK = threading.Lock()
+
+# Overlapped workloads (Linux; OB_OVERLAP=0 turns it off): the next workload is asked for once the current one launched its
+# last pooled pair, and its pairs take the slots that the current one's tail frees. why: 12-06 192-core boxes lost about
+# 20-25 % to workload ends: the last pairs of a workload left most slots idle, and the next workload's two benches ran on
+# an idle box (two low 10-minute bins per 70-minute workload; runs/arch/ob-aws-20261205/README.md in the cyfamate repo).
+# All workloads take slots from one pool; a test is benched once, on an idle machine, and its speeds reused (SCALE_CACHE)
+OVERLAP      = IS_LINUX and os.environ.get('OB_OVERLAP', '1') != '0'
+MAX_INFLIGHT = 3                       # workloads in flight: the newest launching, the one before in its tail, and one more
+                                       # still sending its last report (FINAL_REPORT_WAITS retries take up to 31 minutes)
+SLOT_POOL    = None                    # threading.BoundedSemaphore over the pooled slots, shared by the workloads in flight
+SLOT_COUNT   = 0
+ACTIVE       = 0                       # workloads benching or playing
+ACTIVE_CV    = threading.Condition()
+SCALE_CACHE  = {}                      # (test id, dev, base) : (dev nps, base nps)
 
 # Names of local binaries: no path separators, no leading dot
 LOCAL_NAME = re.compile(r'^[A-Za-z0-9_+-][A-Za-z0-9_.+-]{0,63}$')
@@ -719,17 +734,24 @@ class MatchRunner:
         del results['games'][second]
 
     @staticmethod
-    def kill_everything(config, dev_process, base_process):
+    def kill_everything(config, dev_process, base_process, runners=None):
 
-        # The runners' process trees hold every engine this workload started. Under the lock, so a pooled
-        # task cannot launch a runner after this sweep (abort_flag is set before every call that aborts)
+        # The runners' process trees hold every engine this workload started (runners: the workload's own list, so
+        # one workload never ends another's games). Under the lock, so a pooled task cannot launch a runner after
+        # this sweep (abort_flag is set before every call that aborts)
+        runners = RUNNERS if runners is None else runners
         with RUNNERS_LOCK:
-            while RUNNERS:
-                kill_process_tree(RUNNERS.pop())
+            while runners:
+                kill_process_tree(runners.pop())
 
         # Never kill local binaries by name: the same executable may be running elsewhere on this machine
         if config.workload['test']['dev'].get('local') or config.workload['test']['base'].get('local'):
             return
+
+        # Nor while another workload plays (OVERLAP): it runs the same binaries
+        with ACTIVE_CV:
+            if ACTIVE > 1:
+                return
 
         if IS_LINUX:
             utils.kill_process_by_name('fastchess-ob')
@@ -1275,11 +1297,18 @@ def find_pgn_error(reason, command):
     return data[ii] + pgn
 
 
-def determine_scale_factor(config, dev_name, base_name):
+def determine_scale_factor(config, dev_name, base_name, key=None):
 
-    # Run the benchmarks and compute the scaling NPS value
-    dev_nps  = safe_run_benchmarks(config, 'dev' , dev_name )
-    base_nps = safe_run_benchmarks(config, 'base', base_name)
+    # Run the benchmarks and compute the scaling NPS value. An overlapped workload (key) reuses the speeds its test was
+    # benched at on this machine this session: a bench beside running games would read them low
+    if key is not None and key in SCALE_CACHE:
+        dev_nps, base_nps = SCALE_CACHE[key]
+        print ('\nBenchmarks of this test reused: dev %d nps, base %d nps' % (dev_nps, base_nps))
+    else:
+        dev_nps  = safe_run_benchmarks(config, 'dev' , dev_name )
+        base_nps = safe_run_benchmarks(config, 'base', base_name)
+        if key is not None:
+            SCALE_CACHE[key] = (dev_nps, base_nps)
     ServerReporter.report_nps(config, dev_nps, base_nps)
 
     dev_factor = base_factor = None
@@ -1509,7 +1538,7 @@ def server_request_workload(config):
     config.workload = response.get('workload', None)
 
 
-def complete_workload(config):
+def complete_workload(config, inflight=None):
 
     # Download the opening book, throws an exception on corruption
     prepare_local_book(config)
@@ -1532,18 +1561,10 @@ def complete_workload(config):
     if config.workload['test']['type'] == 'DATAGEN':
         safe_create_genfens_opening_book(config, dev_name)
 
-    # Scale time control based on the Engine's local NPS
-    scale_factor = determine_scale_factor(config, dev_name, base_name)
-
     # Server knows how many copies of the match runner we should run
     runner_cnt      = config.workload['distribution']['runner-count']
     concurrency_per = config.workload['distribution']['concurrency-per']
     rounds_per      = config.workload['distribution']['rounds-per-runner']
-
-    print () # Record this information
-    print ('%d match runner copies' % (runner_cnt))
-    print ('%d concurrent games per copy' % (concurrency_per))
-    print ('%d total rounds per match runner copy\n' % (rounds_per))
 
     # USI games are pooled: one task per game pair, run on runner_cnt * concurrency_per slots, pair-major so every
     # runner copy advances evenly. A slot that ends early takes the next pair of any copy, so the workload's tail is
@@ -1554,52 +1575,113 @@ def complete_workload(config):
     if pooled:
         jobs  = [(x, k) for k in range(rounds_per) for x in range(runner_cnt)]
         slots = runner_cnt * concurrency_per
-        print ('Pooled: %d game pairs on %d slots\n' % (len(jobs), slots))
     else:
         jobs  = [(x, None) for x in range(runner_cnt)]
         slots = runner_cnt
 
-    # Launch and manage all of the match runner workers
-    with ThreadPoolExecutor(max_workers=slots) as executor:
+    # A pooled workload (in a thread of the main loop, OVERLAP) of a test this machine benched joins the workloads in
+    # flight: its pairs take slots of the one shared pool as they free. Any other workload waits for an idle machine,
+    # so its benches and games never share the cores with another workload's games
+    global SLOT_POOL, SLOT_COUNT, ACTIVE
+    overlap = OVERLAP and pooled and inflight is not None
+    key     = (config.workload['test']['id'], dev_name, base_name) if overlap else None
+    with ACTIVE_CV:
+        while ACTIVE and not (key in SCALE_CACHE and SLOT_COUNT == slots):
+            if inflight is not None and inflight.abort.is_set():
+                return
+            ACTIVE_CV.wait(timeout=5)
+        ACTIVE += 1
+        if overlap and SLOT_COUNT != slots:
+            SLOT_POOL, SLOT_COUNT = threading.BoundedSemaphore(slots), slots
 
-        timestamp  = time.time()
-        results    = multiprocessing.Queue()
-        abort_flag = threading.Event()
+    try:
+        # Scale time control based on the Engine's local NPS
+        scale_factor = determine_scale_factor(config, dev_name, base_name, key)
 
-        tasks = [] # Create each of the match runner workers
-        for x, k in jobs:
-            cmd = build_runner_command(config, dev_name, base_name, scale_factor, timestamp, x, k)
-            pgn = MatchRunner.pgn_name(config, timestamp, x, k) if pooled else None
-            tasks.append(executor.submit(run_and_parse_runner, config, cmd, x, results, abort_flag, k, pgn))
+        print () # Record this information
+        print ('%d match runner copies' % (runner_cnt))
+        print ('%d concurrent games per copy' % (concurrency_per))
+        print ('%d total rounds per match runner copy\n' % (rounds_per))
+        if pooled:
+            print ('Pooled: %d game pairs on %d slots%s\n' % (len(jobs), slots, ' (overlapped)' if overlap else ''))
 
-        pgn_files = [MatchRunner.pgn_name(config, timestamp, x, k) for x, k in jobs]
+        # The workload's abort flag also holds its own runners, and when overlapped: the slot pool and the count of
+        # pairs still to launch (the main loop asks for the next workload when it reaches 0)
+        abort_flag = inflight.abort if inflight is not None else threading.Event()
+        abort_flag.runners = []
+        if overlap:
+            abort_flag.pool, abort_flag.todo, abort_flag.launched = SLOT_POOL, len(jobs), inflight.launched
 
-        # Process the Queue until we exit, finish, or are told to stop by the server
-        try:
-            rr = ResultsReporter(config, tasks, results, abort_flag)
-            rr.process_until_finished()
+        # Launch and manage all of the match runner workers
+        with ThreadPoolExecutor(max_workers=slots) as executor:
 
-            # After an abort, pooled tasks that never launched have no PGN
-            if abort_flag.is_set():
-                pgn_files = [f for f in pgn_files if os.path.isfile(f)]
+            timestamp  = time.time()
+            results    = multiprocessing.Queue()
 
-            rr.send_errors(pgn_files)
-            MatchRunner.kill_everything(config, dev_name, base_name)
+            tasks = [] # Create each of the match runner workers
+            for x, k in jobs:
+                cmd = build_runner_command(config, dev_name, base_name, scale_factor, timestamp, x, k)
+                pgn = MatchRunner.pgn_name(config, timestamp, x, k) if pooled else None
+                tasks.append(executor.submit(run_and_parse_runner, config, cmd, x, results, abort_flag, k, pgn))
 
-        # Kill everything during an Exception, but print it
-        except (Exception, KeyboardInterrupt):
-            abort_flag.set()
-            MatchRunner.kill_everything(config, dev_name, base_name)
-            raise
+            pgn_files = [MatchRunner.pgn_name(config, timestamp, x, k) for x, k in jobs]
 
-        # Submit NPS stats
-        if config.workload['test']['type'] in ('SPRT', 'GAMES'):
-            ServerReporter.report_nps_stats(config, pgn_util.collect_nps_stats(pgn_files, scale_factor))
+            # Process the Queue until we exit, finish, or are told to stop by the server
+            try:
+                rr = ResultsReporter(config, tasks, results, abort_flag)
+                rr.process_until_finished()
 
-        # Upload the PGN if requested
-        if config.workload['test']['upload_pgns'] != 'FALSE':
-            compact = config.workload['test']['upload_pgns'] == 'COMPACT'
-            ServerReporter.report_pgn(config, pgn_util.compress_pgn_files(pgn_files, scale_factor, compact))
+                # After an abort, pooled tasks that never launched have no PGN
+                if abort_flag.is_set():
+                    pgn_files = [f for f in pgn_files if os.path.isfile(f)]
+
+                rr.send_errors(pgn_files)
+                MatchRunner.kill_everything(config, dev_name, base_name, abort_flag.runners)
+
+            # Kill everything during an Exception, but print it
+            except (Exception, KeyboardInterrupt):
+                abort_flag.set()
+                MatchRunner.kill_everything(config, dev_name, base_name, abort_flag.runners)
+                raise
+
+    finally:
+        with ACTIVE_CV:
+            ACTIVE -= 1
+            ACTIVE_CV.notify_all()
+
+    # Submit NPS stats
+    if config.workload['test']['type'] in ('SPRT', 'GAMES'):
+        ServerReporter.report_nps_stats(config, pgn_util.collect_nps_stats(pgn_files, scale_factor))
+
+    # Upload the PGN if requested
+    if config.workload['test']['upload_pgns'] != 'FALSE':
+        compact = config.workload['test']['upload_pgns'] == 'COMPACT'
+        ServerReporter.report_pgn(config, pgn_util.compress_pgn_files(pgn_files, scale_factor, compact))
+
+class Inflight(object):
+
+    ## A workload played in a thread of its own (OVERLAP). launched is set once its last pooled pair launched, or the
+    ## workload ended; an exception is kept for the main loop, which raises it there (run_openbench_worker)
+
+    def __init__(self, config):
+        self.config   = config
+        self.abort    = threading.Event()
+        self.launched = threading.Event()
+        self.error    = None
+        self.thread   = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self):
+        try: complete_workload(self.config, self)
+        except BaseException as error: self.error = error
+        finally: self.launched.set()
+
+def end_inflight(inflight):
+
+    # Abort the workloads in flight and wait for their threads; each kills its own runners
+    for work in inflight: work.abort.set()
+    for work in inflight: work.thread.join()
+    inflight.clear()
 
 def safe_download_network_weights(config, branch):
 
@@ -1766,6 +1848,21 @@ def pair_nps(config, pgn):
 
 def run_and_parse_runner(config, command, runner_idx, results_queue, abort_flag, pair=None, pgn=None):
 
+    # Overlapped workloads share one pool of slots: a pooled pair waits for a free slot, and frees it once its runner ended
+    pool = getattr(abort_flag, 'pool', None)
+    if pool is None:
+        return play_runner(config, command, runner_idx, results_queue, abort_flag, pair, pgn)
+
+    while not pool.acquire(timeout=5):
+        if abort_flag.is_set():
+            return
+    try:
+        return play_runner(config, command, runner_idx, results_queue, abort_flag, pair, pgn)
+    finally:
+        pool.release()
+
+def play_runner(config, command, runner_idx, results_queue, abort_flag, pair=None, pgn=None):
+
     # A pooled task (pair = k) prints its command for its copy's first pair only
     if not pair:
         print('\n[#%d] Launching match runner...\n%s\n' % (runner_idx, command))
@@ -1775,7 +1872,13 @@ def run_and_parse_runner(config, command, runner_idx, results_queue, abort_flag,
         if abort_flag.is_set():
             return
         runner = Popen(shlex.split(command), stdout=PIPE)
-        RUNNERS.append(runner)
+        getattr(abort_flag, 'runners', RUNNERS).append(runner)
+
+        # The main loop asks for the next workload once this one launched its last pair (OVERLAP)
+        if hasattr(abort_flag, 'todo'):
+            abort_flag.todo -= 1
+            if abort_flag.todo == 0:
+                abort_flag.launched.set()
 
     results = {
 
@@ -1923,42 +2026,65 @@ def run_openbench_worker(client_args):
     if os.path.isfile('openbench.exit'):
         os.remove('openbench.exit')
 
-    while True:
+    inflight = [] # Workloads in flight (OVERLAP), oldest first
 
-        # Check for exit signal via openbench.exit
-        if os.path.isfile('openbench.exit'):
-            print('Exited via openbench.exit')
-            sys.exit()
+    try:
+        while True:
 
-        try:
-            # Cleanup on each workload request
-            cleanup_client()
+            # Check for exit signal via openbench.exit, once the workloads in flight ended
+            if os.path.isfile('openbench.exit') and not inflight:
+                print('Exited via openbench.exit')
+                sys.exit()
 
-            # Keep asking for a workload until we get a response
-            try_forever(server_request_workload, [config], connection_error)
+            try:
+                # A workload that ended with an exception raises it here, to be handled as in the serial loop
+                for work in [w for w in inflight if not w.thread.is_alive()]:
+                    inflight.remove(work)
+                    if work.error is not None:
+                        raise work.error
 
-            # Complete the workload if there was work to be done
-            if config.workload: complete_workload(config)
+                # Ask for the next workload once the newest in flight launched its last pair
+                if os.path.isfile('openbench.exit') or len(inflight) >= MAX_INFLIGHT \
+                   or (inflight and not inflight[-1].launched.is_set()):
+                    time.sleep(2)
+                    continue
 
-            # Otherwise --fleet workers will exit when there is no work
-            elif config.fleet: time.sleep(TIMEOUT_ERROR); sys.exit()
+                # Cleanup on each workload request
+                cleanup_client()
 
-            # In either case, wait before requesting again
-            else: time.sleep(TIMEOUT_WORKLOAD)
+                # Keep asking for a workload until we get a response
+                try_forever(server_request_workload, [config], connection_error)
 
-        # Caught by client.py, prompting a Client Update
-        except BadVersionException:
-            raise BadVersionException()
+                # Complete the workload if there was work to be done: in a thread of its own when overlapped
+                if config.workload and OVERLAP: inflight.append(Inflight(copy.copy(config)))
 
-        # Fatal error, fully restart the Worker
-        except utils.OpenBenchFatalWorkerException:
-            traceback.print_exc()
-            time.sleep(TIMEOUT_ERROR)
-            config = Configuration(args)
+                elif config.workload: complete_workload(config)
 
-            try_forever(server_configure_fastchess, [config], fastchess_error)
-            try_forever(server_configure_worker, [config], setup_error)
+                # Otherwise --fleet workers will exit when there is no work
+                elif config.fleet and not inflight: time.sleep(TIMEOUT_ERROR); sys.exit()
 
-        except Exception:
-            traceback.print_exc()
-            time.sleep(TIMEOUT_ERROR)
+                # In either case, wait before requesting again
+                else: time.sleep(TIMEOUT_WORKLOAD)
+
+            # Caught by client.py, prompting a Client Update
+            except BadVersionException:
+                end_inflight(inflight)
+                raise BadVersionException()
+
+            # Fatal error, fully restart the Worker
+            except utils.OpenBenchFatalWorkerException:
+                traceback.print_exc()
+                end_inflight(inflight)
+                time.sleep(TIMEOUT_ERROR)
+                config = Configuration(args)
+
+                try_forever(server_configure_fastchess, [config], fastchess_error)
+                try_forever(server_configure_worker, [config], setup_error)
+
+            except Exception:
+                traceback.print_exc()
+                time.sleep(TIMEOUT_ERROR)
+
+    # Any other way out (KeyboardInterrupt, sys.exit in a workload): no workload's engines outlive the worker
+    finally:
+        end_inflight(inflight)
