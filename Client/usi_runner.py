@@ -80,7 +80,7 @@ class Engine:
         threading.Thread(target=self._read, daemon=True).start()
         self.loaded = False
         self.send('usi')
-        names = [l[12:].split(' type ', 1)[0] for l in self.until('usiok', READY_S) if l.startswith('option name ')]
+        names = self.names = [l[12:].split(' type ', 1)[0] for l in self.until('usiok', READY_S) if l.startswith('option name ')]
         for key, value in self.options.items():
             # "Hash" is how OpenBench names the table size; USI calls it USI_Hash
             if key == 'Hash' and 'Hash' not in names and 'USI_Hash' in names:
@@ -565,6 +565,12 @@ def bench_one(cmd, cwd, options, depth, out):
     e = Engine(cmd, cwd, options, 'bench')
     try:
         e.start()
+        # The bench reads nodes from the last info line. A YaneuraOu-style engine holds a PV line that comes
+        # sooner than PvInterval ms after the previous one and may send another line at the end of the search,
+        # so which line comes last, and its node count, depends on speed (192 copies at once, an emulator).
+        # PvInterval 0 sends every PV at once, as the engine's own bench does, so the count is the same everywhere
+        if 'PvInterval' in e.names:
+            e.send('setoption name PvInterval value 0')
         e.new_game()
         nodes, ms = 0, 0.0
         for p in BENCH_POSITIONS:
