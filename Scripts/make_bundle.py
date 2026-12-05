@@ -53,7 +53,11 @@ def main():
 
     exists = gh('release', 'view', a.tag, '-R', a.repo, check=False).returncode == 0
     sums   = {}
-    if exists and gh('release', 'download', a.tag, '-R', a.repo, '-p', 'SHA256SUMS', '-D', stage, check=False).returncode == 0:
+    listed = exists and 'SHA256SUMS' in gh('release', 'view', a.tag, '-R', a.repo, '--json', 'assets', '--jq', '.assets[].name').stdout.split()
+    if listed: # A failed read must stop the run: an upload from an empty list would drop every other file of the release
+        r = gh('release', 'download', a.tag, '-R', a.repo, '-p', 'SHA256SUMS', '-D', stage, check=False)
+        if r.returncode:
+            sys.exit('could not read SHA256SUMS of %s, nothing uploaded: %s' % (a.tag, r.stderr.strip()))
         for line in open(os.path.join(stage, 'SHA256SUMS')).read().splitlines():
             if line.strip():
                 sha, name = line.split(None, 1); sums[name.strip().lstrip('*')] = sha.lower()
