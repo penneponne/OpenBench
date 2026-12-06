@@ -7,7 +7,8 @@
 #   python psv_relay.py --server URL --login login.json --store DIR --repo USER/NAME [--every 120] [--once | --for-min M]
 #
 # login.json: {"username": .., "password": ..} of a superuser of the server. The Hugging Face token is the usual one
-# (HF_TOKEN or `hf auth login`); --repo '' keeps the rows local only.
+# (HF_TOKEN or `hf auth login`), or --token-file, e.g. of a separate account so the dataset's commits do not name the
+# owner; --repo '' keeps the rows local only (closed shards wait in <store>/<test>/ready/ for a later --repo).
 #
 # Each cycle: list the buffer; fetch each file; check it (xz, size = rows x 40, sha256 named in the file name, every
 # row's move legal in its position, result in -1..1); append it to <store>/<test>/open.psv.xz, a chain of xz streams
@@ -179,7 +180,7 @@ def cycle(server, store, args):
     store.close_shards(args.shard_mb << 20, args.shard_h * 3600)
     if args.repo:
         from huggingface_hub import HfApi
-        api = HfApi()
+        api = HfApi(token=open(args.token_file).read().strip() if args.token_file else None)
         api.create_repo(args.repo, repo_type='dataset', private=True, exist_ok=True)
         push_shards(store, args.repo, api)
 
@@ -190,6 +191,7 @@ def main():
     p.add_argument('--login',    required=True, help='json file: username, password of a superuser')
     p.add_argument('--store',    required=True, help='local directory that keeps every row')
     p.add_argument('--repo',     default='', help='Hugging Face dataset repo (private when created here); empty = local only')
+    p.add_argument('--token-file', default='', help='file with the Hugging Face token to commit with (default: HF_TOKEN / hf auth login)')
     p.add_argument('--every',    type=int, default=120, help='seconds between cycles')
     p.add_argument('--shard-mb', type=int, default=1024)
     p.add_argument('--shard-h',  type=float, default=6)
