@@ -13,7 +13,8 @@
 # row's move legal in its position, result in -1..1); append it to <store>/<test>/open.psv.xz, a chain of xz streams
 # that unpacks as one PSV file, with a line in open.jsonl; then delete it on the server. A file that fails the check
 # goes to <store>/bad/. A shard closes at --shard-mb of xz or --shard-h hours, and is committed to the repo as
-# psv/test-<id>/<utc>-<sha12>.psv.xz with its manifest (.json); local shards stay in <store>/<test>/sent/.
+# t<id>/<utc>-<sha12>.xz with its manifest (.json); local shards stay in <store>/<test>/sent/. The repo names neither
+# the game nor the row format (owner's wish); the format is the one above.
 
 import argparse, datetime, hashlib, json, lzma, os, re, sys, time
 import requests
@@ -123,7 +124,7 @@ class Store:
             ready = os.path.join(self.root, test, 'ready')
             os.makedirs(ready, exist_ok=True)
             meta = { 'test' : int(test), 'rows' : sum(e['rows'] for e in entries), 'bytes' : os.path.getsize(xpath),
-                     'sha256' : sha.hexdigest(), 'format' : 'PSV (40-byte PackedSfenValue rows) in concatenated xz streams',
+                     'sha256' : sha.hexdigest(), 'format' : '40-byte rows in concatenated xz streams',
                      'files' : entries }
             with open(os.path.join(ready, stem + '.json'), 'w') as f: json.dump(meta, f, indent=1)
             os.replace(xpath, os.path.join(ready, stem + '.psv.xz'))
@@ -137,8 +138,9 @@ def push_shards(store, repo, api):
         sent  = os.path.join(store.root, test, 'sent')
         for meta in sorted(f for f in (os.listdir(ready) if os.path.isdir(ready) else []) if f.endswith('.json')):
             stem = meta[:-5]
-            ops  = [CommitOperationAdd('psv/test-%s/%s' % (test, f), os.path.join(ready, f)) for f in (stem + '.psv.xz', meta)]
-            api.create_commit(repo, ops, commit_message='test %s: %s' % (test, stem), repo_type='dataset')
+            ops  = [CommitOperationAdd('t%s/%s' % (test, dst), os.path.join(ready, src))
+                    for src, dst in ((stem + '.psv.xz', stem + '.xz'), (meta, meta))]
+            api.create_commit(repo, ops, commit_message='t%s %s' % (test, stem), repo_type='dataset')
             os.makedirs(sent, exist_ok=True)
             for f in (stem + '.psv.xz', meta): os.replace(os.path.join(ready, f), os.path.join(sent, f))
             log('pushed', repo, test, stem)
