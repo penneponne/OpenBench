@@ -18,6 +18,8 @@
 import argparse, datetime, hashlib, json, lzma, os, re, sys, time
 import requests
 
+os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1') # One log line per event, not bars
+
 PSV_ROW = 40
 NAME    = re.compile(r'^(\d+)/(\d+)\.(\d+)\.(\d+)\.([0-9a-f]{12})\.psv\.xz$')
 
