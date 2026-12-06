@@ -777,9 +777,12 @@ def client_worker_info(request):
         return JsonResponse({ 'error' : 'Bad Credentials' })
 
     # Local engines run binaries that never leave their owners' machines, so only trusted
-    # accounts get them: anyone else could only send results for games never played
+    # accounts get them: anyone else could only send results for games never played.
+    # local_engines_for_all: every enabled account gets them. Use it once the binaries are
+    # public downloads (engine bundles) and guest workers are trusted, as the gate then stops no one
     profile = Profile.objects.get(user=user)
-    trusted = profile.approver or user.username in OPENBENCH_CONFIG.get('local_engine_users', [])
+    trusted = OPENBENCH_CONFIG.get('local_engines_for_all') or profile.approver \
+           or user.username in OPENBENCH_CONFIG.get('local_engine_users', [])
 
     # Request update before creating a machine
     info         = json.loads(request.POST['system_info'])

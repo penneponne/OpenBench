@@ -14,6 +14,7 @@
 
     "allow_guest_workers"         : true,
     "local_engine_users"          : ["oldpcworker"],
+    "local_engines_for_all"       : true,
 
     "use_x_accel_redirect"  : false,
     "x_accel_redirect_root" : "/x-accel-media/"
