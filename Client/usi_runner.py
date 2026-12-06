@@ -19,6 +19,14 @@
 # check with every move since its first occurrence (that side loses), and
 # -maxmoves (plies) ends the game as a draw.
 #
+# Datagen (-psvout file=PATH): every searched position is appended to PATH as a
+# 40-byte PSV row (packed sfen, the mover's score: cp, or +-(32000 - n) for a
+# mate in n, bestmove, ply = move number, result for the mover), once the game
+# ended with a result (no rows for an illegal move, a stall or a disconnect).
+# -maxmoves then counts the moves from the game's first position (a book of
+# 10-ply openings still ends at move 320), and -games 1 plays one game per
+# opening, colours alternating.
+#
 # Also used by the worker as a USI bench: run_benchmark() searches a fixed set
 # of positions to a fixed depth, returning (nps, nodes signature).
 
@@ -33,6 +41,8 @@ import subprocess
 import sys
 import threading
 import time
+
+import struct
 
 import cshogi
 
@@ -54,6 +64,10 @@ BENCH_POSITIONS = [
 ]
 
 BENCH_DEPTH = 12
+
+PSV_MATE = 32000
+PSV_ROW  = struct.Struct('<32shHHbB')   # sfen, score, move, ply, result, pad: 40 bytes
+PSV_BAD  = ('illegal move', 'stalled', 'abandoned', 'time forfeit')
 
 
 class EngineError(Exception):
@@ -356,8 +370,29 @@ def opening_sfen(position):
     return board.sfen()
 
 
-def play_game(engines, clocks, start_sfen, adjudicator, max_plies):
+def psv_score(info):
+    ## the mover's score for a PSV row: cp, or +-(32000 - n) for a mate in n ('mate +' / 'mate -' = n 1)
+    kind, val = info.get('score', ('cp', 0))
+    if kind == 'mate':
+        v = str(val)
+        n = abs(int(v)) if v.lstrip('+-').isdigit() else 1
+        return -(PSV_MATE - n) if v.startswith('-') else PSV_MATE - n
+    return max(-PSV_MATE, min(PSV_MATE, val))
+
+
+def psv_bytes(rows, result, term):
+    ## rows: (psfen, score, move16, ply, colour) per searched position -> PSV bytes, b'' for a broken game
+    if not rows or term in PSV_BAD:
+        return b''
+    win = cshogi.WHITE if result == '1-0' else cshogi.BLACK if result == '0-1' else None
+    return b''.join(PSV_ROW.pack(ps, sc, mv, min(ply, 65535), 0 if win is None else 1 if c == win else -1, 0)
+                    for ps, sc, mv, ply, c in rows)
+
+
+def play_game(engines, clocks, start_sfen, adjudicator, max_plies, psv=None):
     ## engines, clocks: {colour: ...}; start_sfen: position after the book moves.
+    ## psv: a list that gets (psfen, score, move16, ply, colour) per searched position (datagen); max_plies then caps
+    ## the move number rather than the plies played here.
     ## -> (result for White, reason, termination, record list, start sfen)
     board = cshogi.Board()
     board.set_sfen(start_sfen)
@@ -376,11 +411,16 @@ def play_game(engines, clocks, start_sfen, adjudicator, max_plies):
         return res + (record, start_sfen)
 
     moves = []
-    for ply in range(max_plies):
+    if psv is not None:
+        import numpy
+        packed = numpy.zeros(32, numpy.uint8)
+    for ply in range(max_plies if psv is None else 1 << 20):
         mover = board.turn
         name, eng, clock = names[mover], engines[mover], clocks[mover]
         if board.is_game_over():
             return finish(lose(mover, '%s is mated' % name, 'normal'))
+        if psv is not None and board.move_number > max_plies:
+            return finish(('1/2-1/2', 'Draw by max moves', 'normal'))
         pos = 'position sfen %s%s' % (start_sfen, (' moves ' + ' '.join(moves)) if moves else '')
         # times for both sides, from the mover's clock and the other's clock
         fields, allow = clock.go_fields('b' if mover == cshogi.BLACK else 'w')
@@ -415,6 +455,9 @@ def play_game(engines, clocks, start_sfen, adjudicator, max_plies):
         mv = usi_move(board, usi) if usi else 0
         if not mv:
             return finish(lose(mover, '%s makes an illegal move %s' % (name, usi or '(none)'), 'illegal move'))
+        if psv is not None:
+            board.to_psfen(packed)
+            psv.append((packed.tobytes(), psv_score(info), cshogi.move16_to_psv(cshogi.move16(mv)), board.move_number, mover))
         board.push(mv)
         moves.append(usi)
         record.append((usi, '%s/%d %.3fs, n=%d, sd=%d' % (
@@ -449,7 +492,7 @@ def parse_cli(argv):
             cfg['engines'].append(dict(kv, options=opts))
         elif flag in ('concurrency', 'rounds', 'games', 'maxmoves', 'srand'):
             cfg[flag] = int(vals[0])
-        elif flag in ('openings', 'pgnout', 'resign', 'draw'):
+        elif flag in ('openings', 'pgnout', 'resign', 'draw', 'psvout'):
             cfg[flag] = kv
     if len(cfg['engines']) != 2:
         raise SystemExit('need two -engine groups')
@@ -483,9 +526,13 @@ def run_match(cfg):
     if opens.get('order', 'random') == 'random':
         random.Random(cfg.get('srand', 0)).shuffle(order)
     start  = int(opens.get('start', 1)) - 1
-    pairs  = cfg['rounds'] if cfg['games'] == 2 else (cfg['rounds'] + 1) // 2
+    per    = 1 if cfg['games'] == 1 else 2   # games per opening
+    pairs  = cfg['rounds'] if per == 2 else cfg['rounds']
     total  = cfg['rounds'] * cfg['games']
     pgn    = cfg.get('pgnout', {}).get('file')
+    psv    = cfg.get('psvout', {}).get('file')
+    if psv and os.path.dirname(psv):
+        os.makedirs(os.path.dirname(psv), exist_ok=True)
     lock   = threading.Lock()
     nextp  = [0]
     procs  = []
@@ -515,17 +562,18 @@ def run_match(cfg):
                     Engine.warm(engines)
                     warmed = True
                 start_sfen = opening_sfen(book[order[(start + k) % len(book)]])
-                for g in (0, 1):
-                    game_no = 2 * k + g + 1
+                for g in range(per):
+                    game_no = per * k + g + 1
                     if game_no > total:
                         return
                     # game 2k-1: first engine is White (gote); game 2k: first engine is Black (sente)
-                    first_white = g == 0
+                    first_white = g == 0 if per == 2 else k % 2 == 0
                     white, black = (engines[0], engines[1]) if first_white else (engines[1], engines[0])
                     ws, bs = (specs[0], specs[1]) if first_white else (specs[1], specs[0])
                     with lock:
                         print('Started game %d of %d (%s vs %s)' % (game_no, total, ws['name'], bs['name']), flush=True)
                     res = None
+                    rows = [] if psv else None
                     for e, colour in ((white, 'White'), (black, 'Black')):
                         try:
                             e.new_game()
@@ -539,9 +587,13 @@ def run_match(cfg):
                     if res is None:
                         res = play_game({cshogi.WHITE: white, cshogi.BLACK: black},
                                         {cshogi.WHITE: Clock(ws), cshogi.BLACK: Clock(bs)},
-                                        start_sfen, adjudicator, cfg['maxmoves'])
+                                        start_sfen, adjudicator, cfg['maxmoves'], rows)
                     result, reason, term, record, start_sfen = res
+                    data = psv_bytes(rows, result, term) if psv else b''
                     with lock:
+                        if data:
+                            with open(psv, 'ab') as fout:
+                                fout.write(data)
                         if pgn:
                             with open(pgn, 'a', encoding='utf-8') as fout:
                                 fout.write(pgn_text(game_no, ws['name'], bs['name'], result, term, record, start_sfen, tcs))

@@ -1753,7 +1753,9 @@ def safe_create_genfens_opening_book(config, dev_name):
             'output'  : fout,
         }
 
-        try: genfens.create_genfens_opening_book(args)
+        try:
+            if MatchRunner.is_usi(config): genfens.create_usi_random_book(args)
+            else: genfens.create_genfens_opening_book(args)
 
         except utils.OpenBenchFailedGenfensException as error:
             ServerReporter.report_engine_error(config, error.message)
@@ -1828,7 +1830,16 @@ def build_runner_command(config, dev_cmd, base_cmd, scale_factor, timestamp, run
     flags += ' ' + MatchRunner.book_settings(config, runner_idx, pair)
     flags += ' ' + MatchRunner.pgnout_settings(config, timestamp, runner_idx, pair)
 
+    # USI datagen writes its rows as PSV (40-byte rows), under OB_PSV_DIR (default PSV/), one file per runner copy
+    if MatchRunner.is_usi(config) and config.workload['test']['type'] == 'DATAGEN':
+        flags += ' -psvout file=%s' % (psv_name(config, timestamp, runner_idx))
+
     return MatchRunner.executable(config) + flags
+
+def psv_name(config, timestamp, runner_idx):
+
+    root = (os.environ.get('OB_PSV_DIR') or 'PSV').replace('\\', '/')
+    return '%s/%d/%d.%d.%d.psv' % (root, int(config.workload['test']['id']), int(config.workload['result']['id']), timestamp, runner_idx)
 
 def pair_nps(config, pgn):
 

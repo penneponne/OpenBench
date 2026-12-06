@@ -34,6 +34,7 @@
 import math
 import os
 import queue
+import re
 import subprocess
 import time
 import multiprocessing
@@ -98,6 +99,43 @@ def convert_fen_to_epd(fen):
     halfmove, fullmove = fen.split()[4:]
 
     return ' '.join(fen.split()[:4]) + ' hmvc %d; fmvn %d;' % (int(halfmove), int(fullmove))
+
+def usi_random_plies(extra):
+
+    # "plies=N" or a bare N in the workload's genfens args; 10 if neither
+    m = re.search(r'(?:plies=)?(\d+)', extra or '')
+    return int(m.group(1)) if m else 10
+
+def create_usi_random_book(args):
+
+    # USI engines have no genfens command: each opening is the initial position plus N uniformly random legal moves,
+    # drawn from the workload's seeds (thread index t, opening i), so every machine builds the same book. A line that
+    # ends with no legal move is drawn again from the next sub-seed
+    import cshogi, random
+
+    N, threads = args['N'], args['threads']
+    plies      = usi_random_plies(args['extra'])
+    start_time = time.time()
+    print ('\nGenerating %d Openings (initial position + %d random moves)...' % (N * threads, plies))
+
+    for t in range(threads):
+        for i in range(N):
+            for sub in range(1000):
+                rng   = random.Random('%s:%d:%d' % (args['seeds'][t % len(args['seeds'])], i, sub))
+                board = cshogi.Board()
+                for _ in range(plies):
+                    moves = list(board.legal_moves)
+                    if not moves: break
+                    board.push(rng.choice(moves))
+                else:
+                    if any(True for _ in board.legal_moves):
+                        break
+            else:
+                raise utils.OpenBenchFailedGenfensException('no playable %d-move line from seed %s' % (plies, args['seeds'][t]))
+            args['output'].write(' '.join(board.sfen().split()[:3]) + ' %d\n' % (plies + 1))
+            genfens_progress_bar(t * N + i + 1, N * threads)
+
+    print('\nFinished Building Opening Book in %.3f seconds' % (time.time() - start_time))
 
 def create_genfens_opening_book(args):
 
