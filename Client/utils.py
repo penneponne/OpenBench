@@ -49,6 +49,12 @@ class OpenBenchBuildFailedException(Exception):
         self.logs    = logs
         super().__init__(self.message)
 
+class OpenBenchSkipWorkloadException(Exception):
+    # A test this machine can not play (e.g. its binary is in no bundle): skipped for the session, not an error
+    def __init__(self, message):
+        self.message = message
+        super().__init__(self.message)
+
 class OpenBenchBadBenchException(Exception):
     def __init__(self, message):
         self.message = message

@@ -275,9 +275,14 @@ class Configuration:
 
         # Local engines we were given a directory for, and can play: USI via usi_runner.py, UCI via fastchess
         self.local_engines = []
+        usi_ok = None
         for engine, build_info in data.items():
             if not build_info.get('local'): continue
-            playable = build_info.get('protocol') == 'usi' or self.fastchess_ver
+            if build_info.get('protocol') == 'usi':
+                usi_ok = usi_runner_ready() if usi_ok is None else usi_ok
+                playable = usi_ok
+            else:
+                playable = self.fastchess_ver
 
             # No --local-engine directory: the engine's build path may name a bundle to download from
             base = bundle_base(build_info.get('path', ''))
@@ -1034,6 +1039,25 @@ def locate_local_engine(config, engine, name):
 
     return None
 
+def usi_runner_ready():
+
+    # usi_runner.py checks the shogi rules with cshogi, so without it every USI bench fails and the
+    # worker skips each test it is given. Checked in a child, as usi_runner.py runs, and installed once if missing
+    check = lambda: subprocess.run([sys.executable, '-c', 'import cshogi'], capture_output=True).returncode == 0
+    if check():
+        return True
+
+    print('[Note] usi_runner.py needs the cshogi package; running: %s -m pip install cshogi' % (sys.executable))
+    try: subprocess.run([sys.executable, '-m', 'pip', 'install', 'cshogi'], timeout=900)
+    except Exception as error: print('[Note] pip failed: %s' % (error))
+
+    if check():
+        return True
+
+    print('[Error] cshogi is not installed, so no USI (shogi) engine is offered. Install it into the Python that runs')
+    print('        this worker (%s -m pip install cshogi), then restart the worker' % (sys.executable))
+    return False
+
 def bundle_base(path):
 
     # An engine bundle is a directory of prebuilt files behind one URL, with a SHA256SUMS list:
@@ -1716,7 +1740,7 @@ def safe_download_engine(config, branch, net_path):
     if config.workload['test'][branch].get('local'):
         if not (path := locate_local_engine(config, engine, branch_name)):
             config.blacklist.append(config.workload['test']['id'])
-            raise Exception('Local binary %s for %s not found' % (branch_name, engine))
+            raise utils.OpenBenchSkipWorkloadException('Local binary %s for %s not found' % (branch_name, engine))
         return path
 
     bin_name = utils.engine_binary_name(engine, commit_sha, net_path)
@@ -2091,6 +2115,11 @@ def run_openbench_worker(client_args):
 
                 try_forever(server_configure_fastchess, [config], fastchess_error)
                 try_forever(server_configure_worker, [config], setup_error)
+
+            # Blacklisted for this session already: ask for other work at once
+            except utils.OpenBenchSkipWorkloadException as error:
+                print('[Note] %s; test skipped on this machine' % (error.message))
+                time.sleep(2)
 
             except Exception:
                 traceback.print_exc()
