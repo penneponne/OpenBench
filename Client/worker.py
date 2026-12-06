@@ -1136,6 +1136,31 @@ def bundle_fetch(config, engine, fname):
     os.replace(dest + '.part', dest)
     return dest
 
+def apply_bundle_defaults(config):
+
+    # A test may leave options (e.g. the net) to an engine_options.txt beside its owner's binary. A bundle
+    # carries them as <name>.options, one line of USI options, listed in SHA256SUMS like any file.
+    # Options the test sets itself win
+    for branch in ['dev', 'base']:
+
+        test   = config.workload['test'][branch]
+        engine = test['engine']
+        if engine not in config.bundles or not LOCAL_NAME.match(test['name'] + '.options'):
+            continue
+
+        # A list that names the binary was uploaded with its .options, if it has one: no request then
+        fname = test['name'] + '.options'
+        path  = os.path.join(config.local_dirs[engine], fname)
+        sums  = config.bundle_sums.get(config.bundles[engine], {})
+        known = any(name.startswith(test['name']) for name in sums) and fname not in sums
+        if not os.path.isfile(path) and (known or not bundle_fetch(config, engine, fname)):
+            continue
+
+        with open(path) as fin:
+            defaults = fin.read().split()
+        keys = { option.split('=', 1)[0] for option in test['options'].split() }
+        test['options'] = ' '.join([d for d in defaults if d.split('=', 1)[0] not in keys] + test['options'].split())
+
 def prepare_bundle_nets(config):
 
     # Bundle engines get the net directory their EvalDir names, from <base>/<name>.zip, unpacked beside the binary
@@ -1566,6 +1591,7 @@ def complete_workload(config, inflight=None):
 
     # Download the opening book, throws an exception on corruption
     prepare_local_book(config)
+    apply_bundle_defaults(config)
     prepare_bundle_nets(config)
     utils.download_opening_book(
         config.workload['test']['book']['sha'   ],
