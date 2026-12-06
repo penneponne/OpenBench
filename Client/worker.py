@@ -24,6 +24,7 @@ import cpuinfo
 import hashlib
 import importlib
 import json
+import lzma
 import math
 import multiprocessing
 import os
@@ -1699,6 +1700,10 @@ def complete_workload(config, inflight=None):
             ACTIVE -= 1
             ACTIVE_CV.notify_all()
 
+    # Datagen rows go to the server's buffer, then the owner's storage (see psv_spool)
+    if MatchRunner.is_usi(config) and config.workload['test']['type'] == 'DATAGEN':
+        psv_spool(config, timestamp, runner_cnt)
+
     # Submit NPS stats
     if config.workload['test']['type'] in ('SPRT', 'GAMES'):
         ServerReporter.report_nps_stats(config, pgn_util.collect_nps_stats(pgn_files, scale_factor))
@@ -1886,10 +1891,81 @@ def build_runner_command(config, dev_cmd, base_cmd, scale_factor, timestamp, run
 
     return MatchRunner.executable(config) + flags
 
-def psv_name(config, timestamp, runner_idx):
+def psv_root():
+    return (os.environ.get('OB_PSV_DIR') or 'PSV').replace('\\', '/')
 
-    root = (os.environ.get('OB_PSV_DIR') or 'PSV').replace('\\', '/')
-    return '%s/%d/%d.%d.%d.psv' % (root, int(config.workload['test']['id']), int(config.workload['result']['id']), timestamp, runner_idx)
+def psv_name(config, timestamp, runner_idx):
+    return '%s/%d/%d.%d.%d.psv' % (psv_root(), int(config.workload['test']['id']), int(config.workload['result']['id']), timestamp, runner_idx)
+
+# Datagen rows leave the worker for the server's buffer (clientSubmitPSV), from where the owner's relay keeps them
+# (Scripts/psv_relay.py). OB_PSV_UPLOAD=1 sends them, 0 keeps them here as before; unset sends the rows of engines that
+# came from a bundle (a guest machine) and keeps those of a --local-engine (the owner's machine, where training reads
+# them). A workload's files move to <OB_PSV_DIR>/upload/<test>/ and leave from there as one xz file (about 1/3 of the
+# size) once 8 MB of rows waited, or 15 min after the oldest. A file the server could not take stays for a later try
+PSV_CHUNK = 8 << 20
+PSV_WAIT  = 900
+PSV_HOLD  = [0] # No upload before this time: the server was full or did not answer
+
+def psv_upload_on(config):
+    flag = os.environ.get('OB_PSV_UPLOAD', '')
+    return flag == '1' if flag in ('0', '1') else config.workload['test']['dev']['engine'] in config.bundles
+
+def psv_spool(config, timestamp, runner_cnt):
+
+    if not psv_upload_on(config):
+        return
+
+    spool = os.path.join(psv_root(), 'upload', str(int(config.workload['test']['id'])))
+    os.makedirs(spool, exist_ok=True)
+    for x in range(runner_cnt):
+        if os.path.isfile(src := psv_name(config, timestamp, x)):
+            os.replace(src, os.path.join(spool, os.path.basename(src)))
+
+    try: psv_flush(config)
+    except Exception: traceback.print_exc() # Rows stay in the spool; the workload's results are already in
+
+def psv_flush(config, budget=120):
+
+    start = time.time()
+    root  = os.path.join(psv_root(), 'upload')
+    tests = sorted(int(d) for d in os.listdir(root) if d.isdigit()) if os.path.isdir(root) else []
+
+    for test in tests:
+        spool = os.path.join(root, str(test))
+        while time.time() >= PSV_HOLD[0] and time.time() - start < budget:
+
+            # Whole rows only: a runner killed mid-write leaves a partial last row
+            files = sorted((os.path.getmtime(p), p, os.path.getsize(p) // 40 * 40) for f in os.listdir(spool)
+                           if f.endswith('.psv') and os.path.isfile(p := os.path.join(spool, f)))
+            if not files or (sum(f[2] for f in files) < PSV_CHUNK and time.time() - files[0][0] < PSV_WAIT):
+                break
+
+            take, size = [], 0
+            for _, path, nbytes in files:
+                if take and size + nbytes > PSV_CHUNK: break
+                take.append((path, nbytes)); size += nbytes
+
+            raw = b''.join(open(path, 'rb').read(nbytes) for path, nbytes in take)
+            if raw:
+                payload = { 'test_id' : test, 'rows' : len(raw) // 40, 'sha256' : hashlib.sha256(raw).hexdigest() }
+                upload  = { 'file' : ('rows.psv.xz', lzma.compress(raw, preset=1)) }
+                try: reply = ServerReporter.report(config, 'clientSubmitPSV', payload, upload).json()
+                except Exception as error: reply = { 'reason' : str(error)[:200] }
+            else:
+                reply = { 'stored' : True }
+
+            if reply.get('stored'):
+                print('PSV: %d rows of test %d sent (%s)' % (len(raw) // 40, test, reply.get('name', 'empty')))
+                for path, _ in take: os.remove(path)
+
+            elif reply.get('reason') == 'rejected': # Kept apart, not sent again
+                os.makedirs(os.path.join(spool, 'rejected'), exist_ok=True)
+                for path, _ in take: os.replace(path, os.path.join(spool, 'rejected', os.path.basename(path)))
+                print('PSV: server rejected %d rows of test %d, kept in %s' % (len(raw) // 40, test, os.path.join(spool, 'rejected')))
+
+            else:
+                PSV_HOLD[0] = time.time() + 600
+                print('PSV: not sent (%s), %d files of test %d kept; next try in 10 min' % (reply.get('reason'), len(take), test))
 
 def pair_nps(config, pgn):
 

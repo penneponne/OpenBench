@@ -966,6 +966,49 @@ def client_submit_pgn(request, machine):
 
     return JsonResponse({})
 
+# Datagen rows (PSV: 40-byte rows), xz-compressed, a few MB per upload. The server only buffers them, under
+# Media/PSVs/<test>/: a relay that holds the owner's storage credentials (Scripts/psv_relay.py) fetches each file and
+# deletes it once it keeps a copy, so no worker needs those credentials and the small disk of a hosted server holds
+# only what the relay has not taken yet. A full buffer (relay away) answers stored=False and the worker keeps its rows
+PSV_ROOT     = os.path.join(MEDIA_ROOT, 'PSVs')
+PSV_NAME     = re.compile(r'^\d+/[0-9a-f.]+\.psv\.xz$')
+PSV_MAX_FILE = 24 << 20  # The client sends at most 8 MB of rows per file
+PSV_MAX_ALL  = 200 << 20 # Buffer cap: a free PythonAnywhere account has 512 MB of disk in all
+
+def psv_buffer():
+    files = []
+    for d in (os.scandir(PSV_ROOT) if os.path.isdir(PSV_ROOT) else []):
+        if d.is_dir() and d.name.isdigit():
+            files += [('%s/%s' % (d.name, e.name), e.stat().st_size) for e in os.scandir(d.path) if e.name.endswith('.psv.xz')]
+    return sorted(files)
+
+@csrf_exempt
+@verify_worker
+def client_submit_psv(request, machine):
+
+    test = Test.objects.filter(id=int(request.POST['test_id'])).first()
+    rows = int(request.POST['rows'])
+    sha  = request.POST['sha256'][:12]
+    blob = request.FILES['file']
+
+    # A rejected file is kept by the worker, apart, and not sent again
+    if not test or test.test_mode != 'DATAGEN' or rows <= 0 or blob.size > PSV_MAX_FILE or not re.fullmatch('[0-9a-f]{12}', sha):
+        return JsonResponse({ 'stored' : False, 'reason' : 'rejected' })
+
+    if sum(size for _, size in psv_buffer()) + blob.size > PSV_MAX_ALL:
+        return JsonResponse({ 'stored' : False, 'reason' : 'full' })
+
+    # <machine>.<ms>.<rows>.<sha12>, written aside then renamed, so the relay never lists a partial file
+    name = '%d.%d.%d.%s.psv.xz' % (machine.id, int(timezone.now().timestamp() * 1000), rows, sha)
+    path = os.path.join(PSV_ROOT, str(test.id), name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + '.part', 'wb') as fout:
+        for chunk in blob.chunks():
+            fout.write(chunk)
+    os.replace(path + '.part', path)
+
+    return JsonResponse({ 'stored' : True, 'name' : '%d/%s' % (test.id, name) })
+
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 #                                                                             #
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
@@ -1095,6 +1138,31 @@ def api_build_info(request):
         }
 
     return api_response(data)
+
+def api_psv(request, action):
+
+    # The relay's side of the PSV buffer, for a logged-in superuser: GET list, GET get?name=, POST delete (name=, one
+    # or more; Django's CSRF check applies, the relay sends its token)
+    if not (request.user.is_authenticated and (request.user.is_superuser or has_manage_permissions(request))):
+        return api_response({ 'error' : 'Requires a superuser session' })
+
+    if action == 'list':
+        files = psv_buffer()
+        return api_response({ 'files' : [{ 'name' : n, 'size' : s } for n, s in files], 'bytes' : sum(s for _, s in files) })
+
+    names = request.GET.getlist('name') if action == 'get' else request.POST.getlist('name')
+    if not names or not all(PSV_NAME.match(n) for n in names):
+        return api_response({ 'error' : 'Bad name' })
+    paths = [os.path.join(PSV_ROOT, *n.split('/')) for n in names]
+
+    if action == 'get' and request.method == 'GET' and os.path.isfile(paths[0]):
+        return OpenBench.utils.media_download_response(paths[0], os.path.basename(paths[0]), -1)
+
+    if action == 'delete' and request.method == 'POST':
+        gone = [n for n, p in zip(names, paths) if os.path.isfile(p) and not os.remove(p)]
+        return api_response({ 'deleted' : gone })
+
+    return api_response({ 'error' : 'Bad request' })
 
 @csrf_exempt
 def api_pgns(request, pgn_id):
