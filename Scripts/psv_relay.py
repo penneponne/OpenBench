@@ -4,7 +4,7 @@
 # dataset repo. Workers upload their rows to the server (clientSubmitPSV); the server keeps them only until this relay
 # took them, so the storage credentials live here and never on a worker.
 #
-#   python psv_relay.py --server URL --login login.json --store DIR --repo USER/NAME [--every 120] [--once]
+#   python psv_relay.py --server URL --login login.json --store DIR --repo USER/NAME [--every 120] [--once | --for-min M]
 #
 # login.json: {"username": .., "password": ..} of a superuser of the server. The Hugging Face token is the usual one
 # (HF_TOKEN or `hf auth login`); --repo '' keeps the rows local only.
@@ -190,16 +190,21 @@ def main():
     p.add_argument('--shard-mb', type=int, default=1024)
     p.add_argument('--shard-h',  type=float, default=6)
     p.add_argument('--once',     action='store_true')
+    p.add_argument('--for-min',  type=float, default=0, help='stop after this many minutes, printing PSV-RELAY-NEXT (for a queue that runs it again)')
     args = p.parse_args()
 
     with open(args.login) as f:
         login = { k : v for k, v in json.load(f).items() if k in ('username', 'password') }
     server, store = Server(args.server, login), Store(args.store)
 
+    start = time.time()
     while True:
         try: cycle(server, store, args)
         except Exception as error: log('cycle failed:', repr(error)[:300])
         if args.once: break
+        if args.for_min and time.time() - start + args.every > args.for_min * 60:
+            log('PSV-RELAY-NEXT')
+            break
         time.sleep(args.every)
 
 if __name__ == '__main__':
