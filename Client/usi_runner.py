@@ -86,10 +86,14 @@ class Engine:
 
     def start(self):
         flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+        env = None
+        if sys.platform.startswith('linux') and self.name.split('-', 1)[0].casefold() == 'cyfamate':
+            env = os.environ.copy()
+            env.setdefault('CYF_WEIGHTS_PRIVATE', '0')
         self.proc = subprocess.Popen(
             self.cmd, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, bufsize=1, universal_newlines=True,
-            encoding='utf-8', errors='replace', creationflags=flags)
+            encoding='utf-8', errors='replace', creationflags=flags, env=env)
         self.lines = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
         self.loaded = False
