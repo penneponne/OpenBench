@@ -68,7 +68,7 @@ from client import try_forever
 
 ## Basic configuration of the Client. These timeouts can be changed at will
 
-CLIENT_VERSION   = 60 # Client version to send to the Server
+CLIENT_VERSION   = 61 # Client version to send to the Server
 TIMEOUT_HTTP     = 30 # Timeout in seconds for HTTP requests
 TIMEOUT_ERROR    = 60 # Timeout in seconds when any errors are thrown
 TIMEOUT_WORKLOAD = 60 # Timeout in seconds between workload requests
@@ -1885,10 +1885,9 @@ def memory_slots(config, want, engines):
         net_mb  = max(net_mb, 1.6 * os.path.getsize(net) / 2**20 if os.path.isfile(net) else 1100)
         each_mb = max(each_mb, 200 + int(hashes.group(1) if hashes else 64))
 
-    # The engines share one copy of each net in /dev/shm. Where it has no room (64 MB in a default Docker
-    # container) each engine keeps a copy of its own
-    try: shm = os.statvfs('/dev/shm'); shared = shm.f_blocks * shm.f_frsize / 2**20 >= 2 * net_mb
-    except OSError: shared = False
+    # With one shared net per machine 384 games need about 170 GB, so this only bites on machines with less, or where
+    # neither /dev/shm nor the disk can hold the shared net
+    shared = utils.shared_net_dir() is not None
 
     total = utils.memory_mb()[0]
     room  = 0.9 * total - (2 * net_mb if shared else 0)
@@ -1896,7 +1895,7 @@ def memory_slots(config, want, engines):
 
     if fits < want:
         print ('[Note] Memory for %d of %d at once: %d MB, %d MB per engine%s' % (fits, want, total, each_mb, '' if shared else
-               ' + %d MB of net, as /dev/shm is too small to share it (Docker: --ipc=host or --shm-size=4g)' % net_mb))
+               ' + %d MB of net, as neither /dev/shm nor /tmp has 3 GB to share it' % net_mb))
     return min(want, fits)
 
 def run_usi_benchmark(config, branch, binary, expected):

@@ -363,6 +363,28 @@ def read_number(path, key=None):
         pass
     return None
 
+def shared_net_dir(need=3 << 30):
+
+    # Where the engines of a Linux machine can share one copy of their nets: /dev/shm, else /tmp/shm on the disk
+    # (a default Docker container has 64 MB of /dev/shm), else None
+    try:
+        shm = os.statvfs('/dev/shm')
+        if shm.f_blocks * shm.f_frsize >= need:
+            return '/dev/shm'
+    except OSError:
+        pass
+
+    try: # The nets already there count as room, or the answer would change once they are written
+        os.makedirs('/tmp/shm', exist_ok=True)
+        disk = os.statvfs('/tmp/shm')
+        held = sum(f.stat().st_blocks * 512 for f in os.scandir('/tmp/shm'))
+        if os.access('/tmp/shm', os.W_OK) and disk.f_bavail * disk.f_frsize + held >= need:
+            return '/tmp/shm'
+    except OSError:
+        pass
+
+    return None
+
 def memory_mb():
 
     # (total, available) in MB, within the container's limit if it has one

@@ -77,9 +77,10 @@ PSV_BAD  = ('illegal move', 'stalled', 'abandoned', 'time forfeit')
 
 # A Linux engine parses its net into a copy of its own before it maps the shared one: 2.3 GB at the peak for a
 # 1.06 GB net, 0.2 GB after (12-16). Hundreds of engines starting at once ran 192 / 384 thread machines out of memory,
-# so the engines being loaded on a machine, by all runners together, may take half of the free memory
+# so the engines being loaded on a machine, by all runners together, may take half of the free memory, 74 GB at most:
+# 384 games (768 engines of 0.19 GB) then stay under 256 GB while they start
 LOAD_MB  = 4600   # two engines, as a game loads both of its engines at once
-LOAD_MAX = 64
+LOAD_MAX = 16
 
 # Games per runner process. One Python process is too slow to serve 384 games
 SHARD_GAMES = 32
@@ -116,6 +117,30 @@ def load_slot():
         os.close(held)
 
 
+def shared_net_engine(path):
+    ## The engines of a machine share one copy of their net in /dev/shm. Where that has no room (64 MB in a default
+    ## Docker container) each of 768 engines would keep 1 GB of its own, so such a machine runs a copy of the binary
+    ## with that path replaced by one of the same length on the disk. Nothing else in the copy differs
+    if not sys.platform.startswith('linux') or utils.shared_net_dir() != '/tmp/shm':
+        return path
+    copy = path + '.tmpshm'
+    try:
+        if not os.path.exists(copy) or os.path.getmtime(copy) < os.path.getmtime(path):
+            with open(path, 'rb') as fin:
+                data = fin.read()
+            if b'/dev/shm' not in data:
+                return path
+            part = '%s.%d.%d' % (copy, os.getpid(), threading.get_ident())
+            with open(part, 'wb') as fout:
+                fout.write(data.replace(b'/dev/shm', b'/tmp/shm'))
+            os.chmod(part, 0o755)
+            os.replace(part, copy)
+        return copy
+    except OSError as error:
+        print('[Note] the net is not shared: %s' % error, file=sys.stderr, flush=True)
+        return path
+
+
 class Engine:
 
     ## One USI engine process. A reader thread feeds stdout lines into a queue
@@ -136,7 +161,7 @@ class Engine:
         self.lines = queue.Queue()
         try:
             self.proc = subprocess.Popen(
-                self.cmd, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                [shared_net_engine(self.cmd[0])] + self.cmd[1:], cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, bufsize=1, universal_newlines=True,
                 encoding='utf-8', errors='replace', creationflags=flags, env=env)
             threading.Thread(target=self._read, daemon=True).start()
