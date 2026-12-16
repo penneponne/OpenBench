@@ -14,7 +14,7 @@ no AVX-512; on such a CPU the client connects but gets no work.
 2. Save [Client/client.py](https://raw.githubusercontent.com/penneponne/OpenBench/master/Client/client.py) into an empty folder
 3. In that folder, run `python client.py -S https://penneponne.pythonanywhere.com -T 4`
 
-`-T` is the number of CPU threads to give (at least 2). Each thread plays one game at a time and needs about 1.5 GB of RAM.
+`-T` is the number of CPU threads to give (at least 2). Each thread plays one game at a time and needs about 1.5 GB of RAM. On Linux the engines share the net: about 0.6 GB per thread, plus 3 GB. With less RAM the worker plays fewer games at once and says so. In Docker, pass `--ipc=host` or `--shm-size=4g`, or the net can not be shared.
 On its first run the client downloads the rest of itself from this repository and the engine files (about 420 MB) from the
 [cyf-bundle](https://github.com/penneponne/OpenBench/releases/tag/cyf-bundle) release, checking each against its SHA256SUMS.
 If the engine fails its benchmark on your machine, the client skips that test and the server logs the error.

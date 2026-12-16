@@ -31,6 +31,7 @@
 # of positions to a fixed depth, returning (nps, nodes signature).
 
 import argparse
+import contextlib
 import datetime
 import os
 import queue
@@ -39,12 +40,16 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import traceback
 
 import struct
 
 import cshogi
+
+import utils
 
 STARTPOS = 'lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1'
 
@@ -70,8 +75,45 @@ PSV_ROW  = struct.Struct('<32shHHbB')   # sfen, score, move, ply, result, pad: 4
 PSV_BAD  = ('illegal move', 'stalled', 'abandoned', 'time forfeit')
 
 
+# A Linux engine parses its net into a copy of its own before it maps the shared one: 2.3 GB at the peak for a
+# 1.06 GB net, 0.2 GB after (12-16). Hundreds of engines starting at once ran 192 / 384 thread machines out of memory,
+# so the engines being loaded on a machine, by all runners together, may take half of the free memory
+LOAD_MB  = 4600   # two engines, as a game loads both of its engines at once
+LOAD_MAX = 64
+
+# Games per runner process. One Python process is too slow to serve 384 games
+SHARD_GAMES = 32
+
+
 class EngineError(Exception):
     pass
+
+
+@contextlib.contextmanager
+def load_slot():
+    ## Held while engines load. The slots are file locks, which end with their process
+    if not sys.platform.startswith('linux'):
+        yield
+        return
+    import fcntl
+    folder = os.path.join(tempfile.gettempdir(), 'openbench-load-%d' % os.getuid())
+    os.makedirs(folder, exist_ok=True)
+    held = None
+    while held is None:
+        for i in range(max(1, min(LOAD_MAX, utils.memory_mb()[1] // 2 // LOAD_MB))):
+            fd = os.open(os.path.join(folder, str(i)), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = fd
+                break
+            except OSError:
+                os.close(fd)
+        else:
+            time.sleep(random.uniform(0.1, 0.3))
+    try:
+        yield
+    finally:
+        os.close(held)
 
 
 class Engine:
@@ -87,15 +129,28 @@ class Engine:
     def start(self):
         flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
         env = None
-        if sys.platform.startswith('linux') and self.name.split('-', 1)[0].casefold() == 'cyfamate':
+        if sys.platform.startswith('linux'):
+            # One copy of the net for all engines, bench copies too. Other engines ignore the variable
             env = os.environ.copy()
             env.setdefault('CYF_WEIGHTS_PRIVATE', '0')
-        self.proc = subprocess.Popen(
-            self.cmd, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, bufsize=1, universal_newlines=True,
-            encoding='utf-8', errors='replace', creationflags=flags, env=env)
         self.lines = queue.Queue()
-        threading.Thread(target=self._read, daemon=True).start()
+        try:
+            self.proc = subprocess.Popen(
+                self.cmd, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, bufsize=1, universal_newlines=True,
+                encoding='utf-8', errors='replace', creationflags=flags, env=env)
+            threading.Thread(target=self._read, daemon=True).start()
+        except (OSError, RuntimeError, MemoryError) as error:
+            # Out of files, processes, threads or memory: an engine that failed to start, not the end of this slot
+            print('engine start failed: %s' % error, file=sys.stderr, flush=True)
+            raise EngineError('disconnect')
+        if sys.platform.startswith('linux'):
+            # If memory does run out, the kernel ends an engine (one game) before the runner or the worker (all games)
+            try:
+                with open('/proc/%d/oom_score_adj' % self.proc.pid, 'w') as fout:
+                    fout.write('500')
+            except OSError:
+                pass
         self.loaded = False
         self.send('usi')
         names = self.names = [l[12:].split(' type ', 1)[0] for l in self.until('usiok', READY_S) if l.startswith('option name ')]
@@ -139,9 +194,25 @@ class Engine:
             if line.split(' ', 1)[0] == token:
                 return out
 
+    def load(self):
+        ## Start, and load the net. An engine that died here played nothing: try again before the game is lost
+        for wait in (5, 15, None):
+            try:
+                with load_slot():
+                    self.start()
+                    self.send('isready')
+                    self.until('readyok', READY_FIRST_S)
+                self.loaded = True
+                return
+            except EngineError as error:
+                self.quit()
+                if wait is None or str(error) != 'disconnect':
+                    raise
+            time.sleep(wait)
+
     def new_game(self):
         if not self.alive():
-            self.start()
+            self.load()
         self.send('usinewgame')
         self.send('isready')
         self.until('readyok', READY_S if self.loaded else READY_FIRST_S)
@@ -154,12 +225,13 @@ class Engine:
         ## starts a runner per game pair, so this is paid once per pair. On a failure every engine is stopped,
         ## and new_game restarts it and records the result as before.
         try:
-            for e in engines:
-                e.start()
-                e.send('isready')
-            for e in engines:
-                e.until('readyok', READY_FIRST_S)
-                e.loaded = True
+            with load_slot():
+                for e in engines:
+                    e.start()
+                    e.send('isready')
+                for e in engines:
+                    e.until('readyok', READY_FIRST_S)
+                    e.loaded = True
         except EngineError:
             for e in engines:
                 e.quit()
@@ -488,7 +560,7 @@ def parse_cli(argv):
             groups.append(cur)
         elif cur is not None:
             cur[1].append(tok)
-    cfg = {'engines': [], 'concurrency': 1, 'rounds': 1, 'games': 2, 'maxmoves': 320}
+    cfg = {'engines': [], 'concurrency': 1, 'rounds': 1, 'games': 2, 'maxmoves': 320, 'shard': (0, 1)}
     for flag, vals in groups:
         kv = dict(v.split('=', 1) for v in vals if '=' in v)
         if flag == 'engine':
@@ -496,6 +568,8 @@ def parse_cli(argv):
             cfg['engines'].append(dict(kv, options=opts))
         elif flag in ('concurrency', 'rounds', 'games', 'maxmoves', 'srand'):
             cfg[flag] = int(vals[0])
+        elif flag == 'shard':
+            cfg[flag] = (int(vals[0]), int(vals[1]))
         elif flag in ('openings', 'pgnout', 'resign', 'draw', 'psvout'):
             cfg[flag] = kv
     if len(cfg['engines']) != 2:
@@ -521,6 +595,16 @@ def pgn_text(game_no, white, black, result, term, record, start_sfen, tcs):
     return '\n'.join('[%s "%s"]' % kv for kv in head) + '\n\n' + body + '\n\n'
 
 
+def run_shards(argv, cfg):
+    ## Splits the games over processes (Linux, where an append to the shared PGN / PSV file is one write). Shard i of n
+    ## plays every n-th pair from pair i, so openings and game numbers are those of a single process
+    n = -(-cfg['concurrency'] // SHARD_GAMES)
+    shards = [subprocess.Popen([sys.executable, os.path.abspath(__file__)] + argv + [
+                  '-concurrency', str(cfg['concurrency'] // n + (i < cfg['concurrency'] % n)), '-shard', str(i), str(n)])
+              for i in range(n)]
+    sys.exit(max([abs(s.wait()) for s in shards]))
+
+
 def run_match(cfg):
     specs  = cfg['engines']
     # without -openings every game starts from the initial position
@@ -538,13 +622,57 @@ def run_match(cfg):
     if psv and os.path.dirname(psv):
         os.makedirs(os.path.dirname(psv), exist_ok=True)
     lock   = threading.Lock()
-    nextp  = [0]
+    first, step = cfg['shard']
+    nextp  = [first]
     procs  = []
     tcs    = ' / '.join(s.get('tc', '') + (' st=' + s['st'] if 'st' in s else '') +
                         (' nodes=' + s['nodes'] if 'nodes' in s else '') for s in specs)
     adj    = (cfg.get('resign'), cfg.get('draw'))
     if pgn and os.path.dirname(pgn):
         os.makedirs(os.path.dirname(pgn), exist_ok=True)
+
+    def play_pair(k, engines, adjudicator):
+        start_sfen = opening_sfen(book[order[(start + k) % len(book)]])
+        for g in range(per):
+            game_no = per * k + g + 1
+            if game_no > total:
+                return
+            # game 2k-1: first engine is White (gote); game 2k: first engine is Black (sente)
+            first_white = g == 0 if per == 2 else k % 2 == 0
+            white, black = (engines[0], engines[1]) if first_white else (engines[1], engines[0])
+            ws, bs = (specs[0], specs[1]) if first_white else (specs[1], specs[0])
+            with lock:
+                print('Started game %d of %d (%s vs %s)' % (game_no, total, ws['name'], bs['name']), flush=True)
+            res = None
+            rows = [] if psv else None
+            for e, colour in ((white, 'White'), (black, 'Black')):
+                try:
+                    e.new_game()
+                except EngineError as error:
+                    # an engine failed outside a move (start, isready): that side loses
+                    dis = str(error) == 'disconnect'
+                    res = ('0-1' if e is white else '1-0',
+                           ('%s disconnects' if dis else "%s's connection stalls") % colour,
+                           'abandoned' if dis else 'stalled', [], start_sfen)
+                    break
+            if res is None:
+                res = play_game({cshogi.WHITE: white, cshogi.BLACK: black},
+                                {cshogi.WHITE: Clock(ws), cshogi.BLACK: Clock(bs)},
+                                start_sfen, adjudicator, cfg['maxmoves'], rows)
+            result, reason, term, record, start_sfen = res
+            data = psv_bytes(rows, result, term) if psv else b''
+            with lock:
+                if data:
+                    with open(psv, 'ab') as fout:
+                        fout.write(data)
+                if pgn:
+                    with open(pgn, 'a', encoding='utf-8') as fout:
+                        fout.write(pgn_text(game_no, ws['name'], bs['name'], result, term, record, start_sfen, tcs))
+                print('Finished game %d (%s vs %s): %s {%s}' % (game_no, ws['name'], bs['name'], result, reason), flush=True)
+            # a stalled or dead engine is restarted for the next game (no stale output)
+            if term in ('stalled', 'abandoned'):
+                for e in (white, black):
+                    e.quit()
 
     def worker():
         engines = []
@@ -555,57 +683,27 @@ def run_match(cfg):
             procs.extend(engines)
         adjudicator = Adjudicator(*adj)
         try:
-            warmed = False
+            warmed, failed = False, 0
             while True:
                 with lock:
                     k = nextp[0]
-                    nextp[0] += 1
+                    nextp[0] += step
                 if k >= pairs:
                     return
                 if not warmed:
                     Engine.warm(engines)
                     warmed = True
-                start_sfen = opening_sfen(book[order[(start + k) % len(book)]])
-                for g in range(per):
-                    game_no = per * k + g + 1
-                    if game_no > total:
-                        return
-                    # game 2k-1: first engine is White (gote); game 2k: first engine is Black (sente)
-                    first_white = g == 0 if per == 2 else k % 2 == 0
-                    white, black = (engines[0], engines[1]) if first_white else (engines[1], engines[0])
-                    ws, bs = (specs[0], specs[1]) if first_white else (specs[1], specs[0])
-                    with lock:
-                        print('Started game %d of %d (%s vs %s)' % (game_no, total, ws['name'], bs['name']), flush=True)
-                    res = None
-                    rows = [] if psv else None
-                    for e, colour in ((white, 'White'), (black, 'Black')):
-                        try:
-                            e.new_game()
-                        except EngineError as error:
-                            # an engine failed outside a move (start, isready): that side loses
-                            dis = str(error) == 'disconnect'
-                            res = ('0-1' if e is white else '1-0',
-                                   ('%s disconnects' if dis else "%s's connection stalls") % colour,
-                                   'abandoned' if dis else 'stalled', [], start_sfen)
-                            break
-                    if res is None:
-                        res = play_game({cshogi.WHITE: white, cshogi.BLACK: black},
-                                        {cshogi.WHITE: Clock(ws), cshogi.BLACK: Clock(bs)},
-                                        start_sfen, adjudicator, cfg['maxmoves'], rows)
-                    result, reason, term, record, start_sfen = res
-                    data = psv_bytes(rows, result, term) if psv else b''
-                    with lock:
-                        if data:
-                            with open(psv, 'ab') as fout:
-                                fout.write(data)
-                        if pgn:
-                            with open(pgn, 'a', encoding='utf-8') as fout:
-                                fout.write(pgn_text(game_no, ws['name'], bs['name'], result, term, record, start_sfen, tcs))
-                        print('Finished game %d (%s vs %s): %s {%s}' % (game_no, ws['name'], bs['name'], result, reason), flush=True)
-                    # a stalled or dead engine is restarted for the next game (no stale output)
-                    if term in ('stalled', 'abandoned'):
-                        for e in (white, black):
-                            e.quit()
+                try:
+                    play_pair(k, engines, adjudicator)
+                    failed = 0
+                except Exception:
+                    # Costs this pair, not the slot for the rest of the workload
+                    traceback.print_exc()
+                    failed += 1
+                    if failed == 5:
+                        raise
+                    for e in engines:
+                        e.quit()
         finally:
             for e in engines:
                 e.quit()
@@ -617,10 +715,14 @@ def run_match(cfg):
         t.join()
 
 
-def bench_one(cmd, cwd, options, depth, out):
+def bench_one(cmd, cwd, options, depth, out, loaded):
     e = Engine(cmd, cwd, options, 'bench')
+    waited = False
     try:
-        e.start()
+        e.new_game()
+        # Every copy loads before any searches, so the speed is that of a fully loaded machine
+        waited = True
+        loaded.wait()
         # The bench reads nodes from the last info line. A YaneuraOu-style engine holds a PV line that comes
         # sooner than PvInterval ms after the previous one and may send another line at the end of the search,
         # so which line comes last, and its node count, depends on speed (192 copies at once, an emulator).
@@ -651,14 +753,17 @@ def bench_one(cmd, cwd, options, depth, out):
         print('bench copy failed: %s %s rc %s' % (type(error).__name__, error, rc), file=sys.stderr, flush=True)
         out.append((None, None))
     finally:
+        if not waited:
+            loaded.wait()
         e.quit()
 
 
 def run_benchmark(cmd, cwd, options, threads, depth=BENCH_DEPTH):
     ## threads copies at once (NPS under load). -> list of (nodes, nps)
     out, ts = [], []
+    loaded = threading.Barrier(threads)
     for _ in range(threads):
-        t = threading.Thread(target=bench_one, args=(cmd, cwd, options, depth, out))
+        t = threading.Thread(target=bench_one, args=(cmd, cwd, options, depth, out, loaded))
         t.start()
         ts.append(t)
     for t in ts:
@@ -672,6 +777,8 @@ def check_bench_positions():
 
 
 if __name__ == '__main__':
+    utils.raise_file_limit()
+    sys.stdout.reconfigure(errors='replace')
     if len(sys.argv) > 1 and sys.argv[1] == 'bench':
         p = argparse.ArgumentParser()
         p.add_argument('bench'); p.add_argument('--cmd', required=True)
@@ -683,4 +790,7 @@ if __name__ == '__main__':
         for nodes, nps in run_benchmark([cmd], os.path.dirname(cmd), opts, a.threads, a.depth):
             print('%s nodes %s nps' % (nodes, nps))
     else:
-        run_match(parse_cli(sys.argv[1:]))
+        cfg = parse_cli(sys.argv[1:])
+        if os.name == 'posix' and cfg['concurrency'] > SHARD_GAMES:
+            run_shards(sys.argv[1:], cfg)
+        run_match(cfg)

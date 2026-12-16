@@ -68,7 +68,7 @@ from client import try_forever
 
 ## Basic configuration of the Client. These timeouts can be changed at will
 
-CLIENT_VERSION   = 59 # Client version to send to the Server
+CLIENT_VERSION   = 60 # Client version to send to the Server
 TIMEOUT_HTTP     = 30 # Timeout in seconds for HTTP requests
 TIMEOUT_ERROR    = 60 # Timeout in seconds when any errors are thrown
 TIMEOUT_WORKLOAD = 60 # Timeout in seconds between workload requests
@@ -98,6 +98,7 @@ RUNNERS_LOCK = threading.Lock()
 OVERLAP      = IS_LINUX and os.environ.get('OB_OVERLAP', '1') != '0'
 MAX_INFLIGHT = 3                       # workloads in flight: the newest launching, the one before in its tail, and one more
                                        # still sending its last report (FINAL_REPORT_WAITS retries take up to 31 minutes)
+BENCH_FAILS  = {}                      # Test id : (failed benches, time of the last), see bench_failed()
 SLOT_POOL    = None                    # threading.BoundedSemaphore over the pooled slots, shared by the workloads in flight
 SLOT_COUNT   = 0
 ACTIVE       = 0                       # workloads benching or playing
@@ -997,12 +998,12 @@ def kill_process_tree(process):
     # Children first, so none of them is orphaned and missed
     try:
         procs = psutil.Process(process.pid).children(recursive=True) + [psutil.Process(process.pid)]
-    except psutil.NoSuchProcess:
+    except psutil.Error:
         return
 
     for proc in procs:
         try: proc.kill()
-        except psutil.NoSuchProcess: pass
+        except psutil.Error: pass
 
 def locate_local_engine(config, engine, name):
 
@@ -1560,6 +1561,7 @@ def server_request_workload(config):
 
     print('\nRequesting Workload from Server...')
 
+    bench_retries(config)
     payload  = { 'machine_id' : config.machine_id, 'secret' : config.secret_token, 'blacklist' : config.blacklist }
     target   = utils.url_join(config.server, 'clientGetWorkload')
     response = requests.post(target, data=payload, timeout=TIMEOUT_HTTP)
@@ -1625,10 +1627,13 @@ def complete_workload(config, inflight=None):
     pooled = MatchRunner.is_usi(config) and config.workload['test']['type'] != 'DATAGEN'
     if pooled:
         jobs  = [(x, k) for k in range(rounds_per) for x in range(runner_cnt)]
-        slots = runner_cnt * concurrency_per
+        slots = memory_slots(config, runner_cnt * concurrency_per, 2)
     else:
         jobs  = [(x, None) for x in range(runner_cnt)]
         slots = runner_cnt
+        if MatchRunner.is_usi(config):
+            games = memory_slots(config, runner_cnt * concurrency_per, 2)
+            concurrency_per = config.workload['distribution']['concurrency-per'] = max(1, games // runner_cnt)
 
     # A pooled workload (in a thread of the main loop, OVERLAP) of a test this machine benched joins the workloads in
     # flight: its pairs take slots of the one shared pool as they free. Any other workload waits for an idle machine,
@@ -1681,6 +1686,11 @@ def complete_workload(config, inflight=None):
             try:
                 rr = ResultsReporter(config, tasks, results, abort_flag)
                 rr.process_until_finished()
+
+                # An exception in a runner's thread stays in its task: show it, or its games vanish without a word
+                failed = [t.exception() for t in tasks if t.done() and not t.cancelled() and t.exception()]
+                if failed:
+                    print ('[Note] %d of %d match runners failed: %r' % (len(failed), len(tasks), failed[0]))
 
                 # After an abort, pooled tasks that never launched have no PGN
                 if abort_flag.is_set():
@@ -1816,6 +1826,20 @@ def safe_create_genfens_opening_book(config, dev_name):
             ServerReporter.report_engine_error(config, error.message)
             raise
 
+def bench_failed(config):
+
+    # The cause may pass (memory, other load), and a test skipped for the session left a whole machine idle: try it
+    # again after 30 minutes, then 1 hour, 2 hours, ... (see bench_retries)
+    test = config.workload['test']['id']
+    BENCH_FAILS[test] = (BENCH_FAILS.get(test, (0, 0))[0] + 1, time.time())
+    config.blacklist.append(test)
+
+def bench_retries(config):
+
+    for test, (count, when) in BENCH_FAILS.items():
+        if test in config.blacklist and time.time() - when > 1800 * 2 ** (count - 1):
+            config.blacklist[:] = [x for x in config.blacklist if x != test]
+
 def safe_run_benchmarks(config, branch, engine):
 
     name     = config.workload['test'][branch]['name']
@@ -1834,7 +1858,7 @@ def safe_run_benchmarks(config, branch, engine):
         # here points at this machine (CPU, OS, memory), not the test: skip the test on this machine and log
         # it, rather than clientBenchError, which ends the test for every worker
         if config.workload['test'][branch].get('local'):
-            config.blacklist.append(config.workload['test']['id'])
+            bench_failed(config)
             ServerReporter.report_engine_error(config, 'Bench failed, test skipped on this machine: ' + error.message)
         else:
             ServerReporter.report_bad_bench(config, error.message)
@@ -1845,10 +1869,41 @@ def safe_run_benchmarks(config, branch, engine):
     return speed
 
 
+def memory_slots(config, want, engines):
+
+    # The USI games (2 engines) or bench copies (1) that fit in this machine's memory, at most want
+    if not IS_LINUX:
+        return want
+
+    net_mb = each_mb = 0
+    for branch in ('dev', 'base'):
+        options = bundle_options(config, branch)
+        engine  = config.workload['test'][branch]['engine']
+        hashes  = re.search(r'\b(?:USI_)?Hash=(\d+)', options)
+        folder  = re.search(r'\bEvalDir=(\S+)', options)
+        net     = os.path.join(getattr(config, 'local_dirs', {}).get(engine, ''), folder.group(1), 'nn.bin') if folder else ''
+        net_mb  = max(net_mb, 1.6 * os.path.getsize(net) / 2**20 if os.path.isfile(net) else 1100)
+        each_mb = max(each_mb, 200 + int(hashes.group(1) if hashes else 64))
+
+    # The engines share one copy of each net in /dev/shm. Where it has no room (64 MB in a default Docker
+    # container) each engine keeps a copy of its own
+    try: shm = os.statvfs('/dev/shm'); shared = shm.f_blocks * shm.f_frsize / 2**20 >= 2 * net_mb
+    except OSError: shared = False
+
+    total = utils.memory_mb()[0]
+    room  = 0.9 * total - (2 * net_mb if shared else 0)
+    fits  = max(1, int(room / (engines * (each_mb + (0 if shared else net_mb)) + 80)))
+
+    if fits < want:
+        print ('[Note] Memory for %d of %d at once: %d MB, %d MB per engine%s' % (fits, want, total, each_mb, '' if shared else
+               ' + %d MB of net, as /dev/shm is too small to share it (Docker: --ipc=host or --shm-size=4g)' % net_mb))
+    return min(want, fits)
+
 def run_usi_benchmark(config, branch, binary, expected):
 
     # USI has no "bench" command: usi_runner.py searches fixed positions to a fixed depth, on all threads at once
-    cmd  = [sys.executable, 'usi_runner.py', 'bench', '--cmd', binary, '--threads', str(config.threads),
+    copies = memory_slots(config, config.threads, 1)
+    cmd  = [sys.executable, 'usi_runner.py', 'bench', '--cmd', binary, '--threads', str(copies),
             '--options', bundle_options(config, branch)]
     engine = os.path.basename(binary)
 
@@ -1858,10 +1913,10 @@ def run_usi_benchmark(config, branch, binary, expected):
     for attempt in (1, 2):
         out  = subprocess.run(cmd, stdout=PIPE, stderr=STDOUT, timeout=1800).stdout.decode('utf-8', 'replace')
         runs = re.findall(r'^(\S+) nodes (\S+) nps', out, re.MULTILINE)
-        if len(runs) == config.threads and all(n.isdigit() and s.isdigit() for n, s in runs):
+        if len(runs) == copies and all(n.isdigit() and s.isdigit() for n, s in runs):
             break
         why = re.findall(r'^bench copy failed: .*$', out, re.MULTILINE)
-        print('[Note] %s bench: %d of %d copies done%s' % (engine, sum(n.isdigit() for n, s in runs), config.threads,
+        print('[Note] %s bench: %d of %d copies done%s' % (engine, sum(n.isdigit() for n, s in runs), copies,
               '; ' + '; '.join(sorted(set(why))[:5]) if why else '; ' + out.strip()[-300:]))
         if attempt == 2:
             raise utils.OpenBenchBadBenchException('[%s] Failed to Execute Benchmark' % (engine))
@@ -2031,7 +2086,7 @@ def play_runner(config, command, runner_idx, results_queue, abort_flag, pair=Non
     while True:
 
         # Read each line of output until the pipe closes and we get "" back
-        line = runner.stdout.readline().strip().decode('ascii')
+        line = runner.stdout.readline().strip().decode('utf-8', 'replace')
         if not line:
             break
 
@@ -2150,6 +2205,8 @@ def run_openbench_worker(client_args):
     setup_error      = '[Note] Unable to establish initial connection with the Server!'
     connection_error = '[Note] Unable to reach the server to request a workload!'
 
+    utils.raise_file_limit()
+
     args   = parse_arguments(client_args) # Merge client.py and worker.py args
     config = Configuration(args)          # Holds System info, args, and Workload info
 
@@ -2213,7 +2270,7 @@ def run_openbench_worker(client_args):
                 traceback.print_exc()
                 end_inflight(inflight)
                 time.sleep(TIMEOUT_ERROR)
-                config = Configuration(args)
+                config = try_forever(Configuration, [args], setup_error)
 
                 try_forever(server_configure_fastchess, [config], fastchess_error)
                 try_forever(server_configure_worker, [config], setup_error)

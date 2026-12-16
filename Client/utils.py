@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import os
 import platform
+import psutil
 import requests
 import shutil
 import subprocess
@@ -332,3 +333,49 @@ def prepare_engine(engine, net_path, branch, source, make_path, out_path, privat
     # Someone should catch this, and possibly report it to the OpenBench server
     message = 'Error during compilation. The logs have been sent to the server'
     raise OpenBenchBuildFailedException(message, comp_output)
+
+
+## Limits of large Linux machines (192 / 384 threads): open files, and memory
+
+def raise_file_limit():
+
+    # A runner holds two pipes per engine: 384 games need 1536 files, over the usual soft limit of 1024, and the
+    # games past the limit never started. The hard limit needs no rights
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 65536 if hard == resource.RLIM_INFINITY else min(hard, 65536)
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except (ImportError, OSError, ValueError):
+        pass
+
+def read_number(path, key=None):
+
+    # The number in a cgroup file, or of one of its "key number" lines. None if there is none ("max")
+    try:
+        with open(path) as fin:
+            for line in fin:
+                words = line.split()
+                if words and (key is None or words[0] == key) and words[-1].isdigit():
+                    return int(words[-1])
+    except OSError:
+        pass
+    return None
+
+def memory_mb():
+
+    # (total, available) in MB, within the container's limit if it has one
+    memory = psutil.virtual_memory()
+    total, free = memory.total, memory.available
+
+    for root, limit, used, cache in (
+        ('/sys/fs/cgroup/', 'memory.max', 'memory.current', 'inactive_file'),
+        ('/sys/fs/cgroup/memory/', 'memory.limit_in_bytes', 'memory.usage_in_bytes', 'total_inactive_file')):
+        cap = read_number(root + limit)
+        if cap and cap < memory.total:
+            held  = (read_number(root + used) or 0) - (read_number(root + 'memory.stat', cache) or 0)
+            total = min(total, cap)
+            free  = min(free, max(0, cap - held))
+
+    return total // 2**20, free // 2**20

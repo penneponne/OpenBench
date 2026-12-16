@@ -186,3 +186,9 @@ if __name__ == '__main__':
 
         except KeyboardInterrupt:
             break
+
+        # One bad moment (the network, the disk, memory) must not end an unattended worker
+        except Exception:
+            traceback.print_exc()
+            print ('[NOTE] Worker failed, starting it again in 60 seconds...')
+            time.sleep(60)

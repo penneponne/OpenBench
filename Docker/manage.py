@@ -153,6 +153,7 @@ def spawn(threads, count, prefix, creds):
             '--name', name,
             '--cpuset-cpus', cpuset,
             '--cpuset-mems', mems,
+            '--shm-size', '4g', # The engines of a worker share their net there (64 MB by default)
             *(['-v', '%s:/home/worker/credentials:ro' % (creds)] if creds else []),
             '-e', 'OPENBENCH_USERNAME=%s'     % (user),
             '-e', 'OPENBENCH_PASSWORD=%s'     % (password),
