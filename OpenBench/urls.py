@@ -76,6 +76,7 @@ urlpatterns = [
     path(r'clientWorkerInfo/', views.client_worker_info),
     path(r'clientGetWorkload/', views.client_get_workload),
     path(r'clientGetNetwork/<str:engine>/<str:name>/', views.client_get_network),
+    path(r'bundle/<str:key>/<str:name>', views.bundle_file),
     path(r'clientBenchError/', views.client_bench_error),
     path(r'clientSubmitNPS/', views.client_submit_nps),
     path(r'clientSubmitError/', views.client_submit_error),

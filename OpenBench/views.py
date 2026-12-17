@@ -848,6 +848,22 @@ def client_get_network(request, engine, name):
     # Return the requested Neural Network file for the Client
     return networks(request, engine, 'DOWNLOAD', name, client=True)
 
+def bundle_file(request, key, name):
+
+    # An engine bundle served by this host: the files of Media/bundle/<key>, whose SHA256SUMS lists all files. The ones that
+    # are not here (nets: too large for a small host) come from the release page named in its ELSEWHERE file. No page links here
+    root = os.path.join(MEDIA_ROOT, 'bundle', key)
+    path = os.path.join(root, name)
+
+    if not re.fullmatch(r'\w+', key) or not re.fullmatch(r'\w[\w.+-]*', name) or name == 'ELSEWHERE' or not os.path.isdir(root):
+        raise django.http.Http404()
+
+    if os.path.isfile(path):
+        return django.http.FileResponse(open(path, 'rb'), as_attachment=True, filename=name)
+
+    with open(os.path.join(root, 'ELSEWHERE')) as fin:
+        return django.http.HttpResponseRedirect(fin.read().strip() + '/' + name)
+
 @csrf_exempt
 @verify_worker
 def client_get_workload(request, machine):
