@@ -68,7 +68,7 @@ from client import try_forever
 
 ## Basic configuration of the Client. These timeouts can be changed at will
 
-CLIENT_VERSION   = 61 # Client version to send to the Server
+CLIENT_VERSION   = 62 # Client version to send to the Server
 TIMEOUT_HTTP     = 30 # Timeout in seconds for HTTP requests
 TIMEOUT_ERROR    = 60 # Timeout in seconds when any errors are thrown
 TIMEOUT_WORKLOAD = 60 # Timeout in seconds between workload requests
@@ -380,7 +380,7 @@ class ServerReporter:
         payload['secret']     = config.secret_token
 
         target   = utils.url_join(config.server, endpoint)
-        response = requests.post(target, data=payload, files=files, timeout=TIMEOUT_HTTP)
+        response = requests.post(target, data=payload, files=files, timeout=TIMEOUT_HTTP * (4 if files else 1))
 
         # Check for a json repsone, to look for Client Version Errors
         try: as_json = response.json()
@@ -1682,6 +1682,12 @@ def complete_workload(config, inflight=None):
 
             pgn_files = [MatchRunner.pgn_name(config, timestamp, x, k) for x, k in jobs]
 
+            # Datagen rows leave during the workload too: one of a 384 thread machine runs for over an hour
+            psv_stop, psv_pump = threading.Event(), None
+            if MatchRunner.is_usi(config) and config.workload['test']['type'] == 'DATAGEN' and psv_upload_on(config):
+                psv_pump = threading.Thread(target=psv_pump_run, args=(config, psv_stop), daemon=True)
+                psv_pump.start()
+
             # Process the Queue until we exit, finish, or are told to stop by the server
             try:
                 rr = ResultsReporter(config, tasks, results, abort_flag)
@@ -1705,6 +1711,10 @@ def complete_workload(config, inflight=None):
                 MatchRunner.kill_everything(config, dev_name, base_name, abort_flag.runners)
                 raise
 
+            finally:
+                psv_stop.set()
+                if psv_pump: psv_pump.join()
+
     finally:
         with ACTIVE_CV:
             ACTIVE -= 1
@@ -1712,7 +1722,7 @@ def complete_workload(config, inflight=None):
 
     # Datagen rows go to the server's buffer, then the owner's storage (see psv_spool)
     if MatchRunner.is_usi(config) and config.workload['test']['type'] == 'DATAGEN':
-        psv_spool(config, timestamp, runner_cnt)
+        psv_spool(config)
 
     # Submit NPS stats
     if config.workload['test']['type'] in ('SPRT', 'GAMES'):
@@ -1954,9 +1964,11 @@ def psv_name(config, timestamp, runner_idx):
 # Datagen rows leave the worker for the server's buffer (clientSubmitPSV), from where the owner's relay keeps them
 # (Scripts/psv_relay.py). OB_PSV_UPLOAD=1 sends them, 0 keeps them here as before; unset sends the rows of engines that
 # came from a bundle (a guest machine) and keeps those of a --local-engine (the owner's machine, where training reads
-# them). A workload's files move to <OB_PSV_DIR>/upload/<test>/ and leave from there as one xz file (about 1/3 of the
-# size) once 8 MB of rows waited, or 15 min after the oldest. A file the server could not take stays for a later try
-PSV_CHUNK = 8 << 20
+# them). Every minute the files move to <OB_PSV_DIR>/upload/<test>/, in pieces of at most 8 MB, and leave from there as one
+# xz file (about 1/3 of the size) once 8 MB of rows waited, or 15 min after the oldest. A file the server could not take
+# stays for a later try. Files left by a workload that was cut short, or by an older client, are picked up as well
+PSV_CHUNK = (8 << 20) // 40 * 40
+PSV_SETTLE = 5 # Seconds without a write before a moved file is read: a runner may still hold it open
 PSV_WAIT  = 900
 PSV_HOLD  = [0] # No upload before this time: the server was full or did not answer
 
@@ -1964,19 +1976,48 @@ def psv_upload_on(config):
     flag = os.environ.get('OB_PSV_UPLOAD', '')
     return flag == '1' if flag in ('0', '1') else config.workload['test']['dev']['engine'] in config.bundles
 
-def psv_spool(config, timestamp, runner_cnt):
+def psv_pump_run(config, stop):
+    while not stop.wait(60):
+        psv_spool(config)
+
+def psv_spool(config):
 
     if not psv_upload_on(config):
         return
 
-    spool = os.path.join(psv_root(), 'upload', str(int(config.workload['test']['id'])))
-    os.makedirs(spool, exist_ok=True)
-    for x in range(runner_cnt):
-        if os.path.isfile(src := psv_name(config, timestamp, x)):
-            os.replace(src, os.path.join(spool, os.path.basename(src)))
+    try:
+        root = os.path.join(psv_root(), 'upload')
+        os.makedirs(os.path.join(root, str(int(config.workload['test']['id']))), exist_ok=True)
+        for test in filter(str.isdigit, os.listdir(root)):
+            spool = os.path.join(root, test)
+            psv_collect(os.path.join(psv_root(), test), spool)
+            psv_collect(os.path.join(spool, 'rejected'), spool, PSV_CHUNK) # Rejected for its size by clients before 62
+        psv_flush(config)
+    except Exception: traceback.print_exc() # Rows stay where they are; the workload's results are not affected
 
-    try: psv_flush(config)
-    except Exception: traceback.print_exc() # Rows stay in the spool; the workload's results are already in
+def psv_collect(src_dir, spool, above=0):
+
+    # Match runners append to their file once per game, and make it anew after it moved: the moved name is unique
+    for name in (os.listdir(src_dir) if os.path.isdir(src_dir) else []):
+        src = os.path.join(src_dir, name)
+        if name.endswith('.psv') and os.path.getsize(src) > above:
+            os.replace(src, os.path.join(spool, '%s.%d.big' % (name[:-4], time.time_ns())))
+
+    # Cut into pieces the server takes, whole rows only: a runner killed mid-write leaves a partial last row
+    for name in sorted(f for f in os.listdir(spool) if f.endswith('.big')):
+        src = os.path.join(spool, name)
+        if time.time() - os.path.getmtime(src) < PSV_SETTLE:
+            continue
+        pieces = []
+        with open(src, 'rb') as fin:
+            while len(raw := fin.read(PSV_CHUNK)) >= 40:
+                pieces.append(os.path.join(spool, '%s.%d' % (name[:-4], len(pieces))))
+                with open(pieces[-1] + '.part', 'wb') as fout:
+                    fout.write(raw[:len(raw) // 40 * 40])
+        for piece in pieces:
+            os.utime(piece + '.part', (os.path.getatime(src), os.path.getmtime(src)))
+            os.replace(piece + '.part', piece + '.psv')
+        os.remove(src)
 
 def psv_flush(config, budget=120):
 
@@ -2018,8 +2059,8 @@ def psv_flush(config, budget=120):
                 print('PSV: server rejected %d rows of test %d, kept in %s' % (len(raw) // 40, test, os.path.join(spool, 'rejected')))
 
             else:
-                PSV_HOLD[0] = time.time() + 600
-                print('PSV: not sent (%s), %d files of test %d kept; next try in 10 min' % (reply.get('reason'), len(take), test))
+                PSV_HOLD[0] = time.time() + 120
+                print('PSV: not sent (%s), %d files of test %d kept; next try in 2 min' % (reply.get('reason'), len(take), test))
 
 def pair_nps(config, pgn):
 
